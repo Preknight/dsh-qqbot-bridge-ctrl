@@ -31,7 +31,7 @@ class StubBridge:
     def __init__(self):
         self.calls = []
         self.switch_workspace_result = {
-            "ok": True, "already": False, "sessionId": "s-beta-new",
+            "ok": True, "already": False, "pending": True, "sessionId": "",
             "workspace": {"id": "ws-b", "title": "工作区乙", "path": "C:/work/beta"},
             "previous": "s-alpha-old",
         }
@@ -106,10 +106,20 @@ async def main():
 
     bot = make_bot()
     reply = await run_command(bot, "/切换 2")
-    check("/切换 <n> forwards target and reports new session and return path",
+    check("/切换 <n> forwards target and reports a lazy selection with return path",
           bot.bridge.calls == [("switch_workspace", CONV, "2")]
-          and "已切到工作区 **工作区乙**" in reply and "s-beta-new" in reply
-          and "不带旧会话上下文" in reply and "/切回" in reply)
+          and "已选择工作区 **工作区乙**" in reply and "没有提前新建会话" in reply
+          and "s-beta-new" not in reply and "/切回" in reply)
+
+    bot = make_bot()
+    bot.bridge.switch_workspace_result = {
+        "ok": True, "already": True, "pending": True, "sessionId": "",
+        "workspace": {"title": "工作区乙", "path": "C:/work/beta"},
+    }
+    reply = await run_command(bot, "/切换 2")
+    check("re-selecting the pending workspace stays lazy",
+          "仍选定工作区 **工作区乙**" in reply and "没有提前新建会话" in reply
+          and "/切回" not in reply)
 
     bot = make_bot()
     bot.bridge.switch_workspace_result = {

@@ -718,17 +718,20 @@ export function apply(ctx, rawConfig) {
     sessionCount: row.sessionIds.length,
   })
 
-  // 当前工作区：优先用已绑定会话的真实归属；刚 /新会话 解绑但尚未发消息时，
-  // 用持久化的 scopes[convKey] 兜底。这样重启 DSH 也不会丢选择。
+  // 当前选中的工作区：显式选择（scopes）优先。选择工作区只记范围，不抢建空白会话；
+  // 真正发消息时才换绑到该范围内新建的会话。/新会话 解绑后也继续沿用这个范围。
   const currentWorkspaceOf = (convKey, rows) => {
+    const scope = store.scopeOf(convKey)
+    if (scope !== undefined) {
+      const scoped = rows.find(row => (scope.id !== '' && row.id === scope.id) || sameWorkspacePath(row.path, scope.path))
+      if (scoped !== undefined) return scoped
+    }
     const bound = store.sessionOf(convKey)
     if (bound !== undefined) {
       const owner = rows.find(row => row.sessionIds.includes(String(bound)))
       if (owner !== undefined) return owner
     }
-    const scope = store.scopeOf(convKey)
-    if (scope === undefined) return undefined
-    return rows.find(row => (scope.id !== '' && row.id === scope.id) || sameWorkspacePath(row.path, scope.path))
+    return undefined
   }
 
   const rememberWorkspace = async (convKey, row) => {
@@ -1322,10 +1325,11 @@ export function apply(ctx, rawConfig) {
       const host = await listSessions()
       if (host.error !== undefined) return { ok: false, error: '会话列表不可用：' + host.error }
       const bound = store.sessionOf(convKey)
+      const boundHere = bound !== undefined && workspace.sessionIds.includes(String(bound))
       return {
         ok: true,
         workspace: publicWorkspace(workspace),
-        currentSessionId: bound ?? '',
+        currentSessionId: boundHere ? bound : '',
         sessions: sessionsOfWorkspace(workspace, host.sessions).map((row, at) => ({
           index: at + 1,
           id: row.id,
@@ -1333,44 +1337,37 @@ export function apply(ctx, rawConfig) {
           updatedAt: row.updatedAt ?? 0,
           running: row.running === true,
           blank: row.blank === true,
-          current: bound !== undefined && row.id === String(bound),
+          current: boundHere && row.id === String(bound),
         })),
       }
     },
-    /** Choose a workspace (index/title/id/path) and start a new Session inside it. */
+    /** Choose a workspace lazily; the Session is created by the next real message or /会话 pick. */
     'switch-workspace': async (body) => {
       await ready
       const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
       if (convKey === '') return { ok: false, error: 'convKey required' }
-      const sessionController = host.sessionController
-      if (sessionController === undefined) return { ok: false, error: 'sessionController unavailable' }
       const rows = workspaceRows()
       if (rows === undefined) return { ok: false, error: 'DSH 工作区服务不可用（需要提供 WorkspaceRegistry 的 DSH 0.3+）' }
       const choice = resolveWorkspaceChoice(rows, body?.target)
       if (choice.error !== undefined) return { ok: false, error: choice.error }
       const workspace = choice.row
       const previous = store.sessionOf(convKey)
-      if (previous !== undefined && currentWorkspaceOf(convKey, rows)?.id === workspace.id && workspace.sessionIds.includes(String(previous))) {
-        return { ok: true, already: true, convKey, sessionId: previous, previous, workspace: publicWorkspace(workspace) }
+      // 已绑定的会话就在目标工作区：不新建、不移动，只把选择同步到这个工作区。
+      if (previous !== undefined && workspace.sessionIds.includes(String(previous))) {
+        await rememberWorkspace(convKey, workspace)
+        return { ok: true, already: true, pending: false, convKey, sessionId: previous, previous, workspace: publicWorkspace(workspace) }
       }
-      let sessionId = ''
-      try {
-        const created = await sessionController.create({ cwd: workspace.path })
-        sessionId = String(created?.sessionId ?? '')
-      } catch (error) {
-        return { ok: false, error: 'create failed: ' + (error instanceof Error ? error.message : String(error)) }
-      }
-      if (sessionId === '') return { ok: false, error: 'create failed: Host 没有返回 sessionId' }
-      // create({cwd}) 不会自动建立侧栏分组；始终走进程内 attach（连默认 cwd 也挂）。
-      const attached = await attachWorkspace(sessionId, workspace.path)
-      if (!attached.ok) return { ok: false, error: `新会话已创建，但挂入工作区失败：${attached.reason}` }
-      await store.switchTo(convKey, sessionId)
+      const selected = currentWorkspaceOf(convKey, rows)
+      const already = selected?.id === workspace.id
       await rememberWorkspace(convKey, workspace)
-      sessionToConv.set(sessionId, convKey)
-      workspaceEnsured.add(convKey)
-      contexts.delete(convKey)
-      log(`workspace switched: ${convKey} → ${workspace.title} (${workspace.path}), session=${sessionId}, was=${previous ?? 'none'}`)
-      return { ok: true, already: false, convKey, sessionId, previous: previous ?? '', workspace: publicWorkspace(workspace) }
+      if (!already) {
+        workspaceEnsured.delete(convKey)
+        contexts.delete(convKey)
+      }
+      if (!already) log(`workspace selected: ${convKey} → ${workspace.title} (${workspace.path}), session deferred, was=${previous ?? 'none'}`)
+      // 不调用 sessionController.create：用户可能只是看看、改选或马上选旧会话。
+      // 下一条真实消息会在 inbound 里创建并绑定，并把 previous 记入 returns 供 /切回。
+      return { ok: true, already, pending: true, convKey, sessionId: '', previous: previous ?? '', workspace: publicWorkspace(workspace) }
     },
     /** Move one QQ conversation onto another existing Session ('' = go back). */
     switch: async (body) => {
@@ -1381,6 +1378,17 @@ export function apply(ctx, rawConfig) {
       if (convKey === '') return { ok: false, error: 'convKey required' }
       const rows = workspaceRows() ?? []
       if (rawSessionId === '' && target === '') {
+        // 刚选了别的工作区但还没发消息/未选旧会话：绑定仍在原工作区，/切回 只撤销这次选择。
+        const bound = store.sessionOf(convKey)
+        if (bound !== undefined) {
+          const owner = rows.find(row => row.sessionIds.includes(String(bound)))
+          const selected = currentWorkspaceOf(convKey, rows)
+          if ((owner?.id ?? '') !== (selected?.id ?? '')) {
+            await rememberWorkspace(convKey, owner)
+            log(`workspace selection reverted: ${convKey} → ${owner === undefined ? '未分组' : owner.title}; session ${bound} kept`)
+            return { ok: true, convKey, sessionId: bound, workspace: owner === undefined ? null : publicWorkspace(owner), cwd: owner?.path ?? '', reverted: true }
+          }
+        }
         const restored = await store.switchBack(convKey)
         if (restored === undefined) return { ok: false, error: '没有可切回的会话' }
         contexts.delete(convKey)
@@ -1478,6 +1486,7 @@ export function apply(ctx, rawConfig) {
       const wsOverrides = { autoGroup: body?.autoGroup ?? body?.auto_group, autoGroupRoot: body?.autoGroupRoot ?? body?.auto_group_root }
       const targetDir = await targetDirFor(convKey, wsOverrides)
       let sessionId = store.sessionOf(convKey)
+      let suspendedPrevious
       let freshSession = false
       if (sessionId !== undefined && !(await sessionAlive(sessionId))) {
         // 原来的会话确实没了（在 DSH 里被删/归档）：**这时才该新建**。
@@ -1485,6 +1494,39 @@ export function apply(ctx, rawConfig) {
         await store.unbind(convKey)
         sessionId = undefined
         workspaceEnsured.delete(convKey)
+      }
+      if (sessionId !== undefined) {
+        // 显式选了工作区时，绑定会话必须属于该工作区；不属于就先"挂起"旧绑定，
+        // 等这里真正要发消息时才在新工作区 create。绝不能因一次 /切换 就造空会话。
+        const scope = store.scopeOf(convKey)
+        if (scope !== undefined) {
+          const rows = workspaceRows()
+          const scoped = rows?.find(item => (scope.id !== '' && item.id === scope.id) || sameWorkspacePath(item.path, scope.path))
+          if (rows !== undefined && scoped !== undefined) {
+            const owner = rows.find(row => row.sessionIds.includes(String(sessionId)))
+            if (owner !== undefined && owner.id !== scoped.id) {
+              suspendedPrevious = sessionId
+              log(`workspace changed for ${convKey}: suspending ${sessionId} from ${owner.title}; next message creates in ${scoped.path}`)
+              sessionId = undefined
+              workspaceEnsured.delete(convKey)
+            } else if (owner === undefined) {
+              // 旧版遗留的未分组会话：目录就是所选工作区时直接收编，不丢上下文。
+              const host = await listSessions()
+              const row = host.error === undefined ? host.sessions.find(item => item.id === String(sessionId)) : undefined
+              if (host.error === undefined && row !== undefined && samePath(row.cwd, scoped.path)) {
+                const attached = await attachWorkspace(sessionId, scoped.path)
+                if (attached.ok) log(`adopted ungrouped session ${sessionId} into workspace ${scoped.path}`)
+                else log(`adopt ungrouped session failed (${sessionId}): ${attached.reason}`)
+              } else if (host.error === undefined && row !== undefined) {
+                suspendedPrevious = sessionId
+                log(`workspace changed for ${convKey}: suspending ungrouped ${sessionId}; next message creates in ${scoped.path}`)
+                sessionId = undefined
+                workspaceEnsured.delete(convKey)
+              }
+              // 列表读失败时保持旧绑定，宁可暂时留在原处也不冒险多建空会话/丢上下文。
+            }
+          }
+        }
       }
       if (sessionId !== undefined && !workspaceEnsured.has(convKey)) {
         // 自动分组对"已绑定的旧会话"同样生效：复用 /分组 的搬家逻辑（moveSessionTo）
@@ -1524,6 +1566,10 @@ export function apply(ctx, rawConfig) {
           if (attached.ok) log(`auto-group attached ${convKey} to workspace ${targetDir}`)
           else log(`auto-group attach failed (${convKey}): ${attached.reason}`)
         }
+      }
+      if (suspendedPrevious !== undefined) {
+        // switchTo 保留 returns[convKey] = 旧绑定，之后 /切回 可恢复旧会话；bind 不覆盖 returns。
+        await store.switchTo(convKey, sessionId)
       }
       await store.bind(convKey, sessionId, typeof body?.approvalTarget === 'string' ? body.approvalTarget : undefined)
         sessionToConv.set(String(sessionId), convKey)

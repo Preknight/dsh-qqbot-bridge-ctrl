@@ -1740,8 +1740,8 @@ class DSHBot(Client):
             lines.append("")
             lines.append("当前 QQ 会话还没挂到任何工作区（未分组）。")
         lines.append("")
-        lines.append("`/切换 <序号|标题|路径>` 选工作区并新开一个会话。")
-        lines.append("想接旧会话：选好工作区后发 `/会话`，再用 `/会话 <序号|标题>` 切过去。")
+        lines.append("`/切换 <序号|标题|路径>` 选中工作区（不会马上建会话）。")
+        lines.append("选好后发 `/会话` 接旧会话，或直接发消息在该工作区新建。")
         return "\n".join(lines)
 
     async def model_text(self, conv_key: str, query: str = "") -> str:
@@ -1966,6 +1966,16 @@ class DSHBot(Client):
                 return True
             workspace = result.get("workspace") or {}
             title = workspace.get("title") or "未命名工作区"
+            if result.get("pending"):
+                lines = [
+                    f"{'仍选定' if result.get('already') else '已选择'}工作区 **{title}**",
+                    f"`{workspace.get('path')}`",
+                    "没有提前新建会话：直接发消息才在这里新建，或发 /会话 选择已有会话。",
+                ]
+                if result.get("previous"):
+                    lines.append("原会话还保留着，发 /切回 可回到原工作区。")
+                await self.send_text(conv_key, "\n".join(lines))
+                return True
             if result.get("already"):
                 await self.send_text(
                     conv_key,
@@ -1976,7 +1986,7 @@ class DSHBot(Client):
             lines = [
                 f"已切到工作区 **{title}**",
                 f"`{workspace.get('path')}`",
-                f"已新开会话：`{result.get('sessionId')}`（不带旧会话上下文）",
+                f"沿用已绑定会话：`{result.get('sessionId')}`",
             ]
             if result.get("previous"):
                 lines.append("原来那个会话还在，发 /切回 可以回去。")
