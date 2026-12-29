@@ -7,7 +7,11 @@ import { createServer } from 'node:http'
 
 const MAX_BODY_BYTES = 1 << 20
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
-const ROUTES = new Set(['health', 'status', 'pull', 'inbound', 'approval', 'reset', 'switch', 'sessions', 'judge', 'permission', 'rebind', 'commands', 'settings', 'command', 'answer', 'install'])
+const ROUTES = new Set([
+  'health', 'status', 'pull', 'inbound', 'approval', 'reset', 'switch', 'sessions',
+  'workspaces', 'workspace-sessions', 'switch-workspace',
+  'judge', 'permission', 'rebind', 'commands', 'settings', 'command', 'answer', 'install',
+])
 
 /** Write one JSON response. */
 function respond(res, status, value) {

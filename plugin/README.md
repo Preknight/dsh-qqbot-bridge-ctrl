@@ -38,6 +38,12 @@ DeepSeek Harness Host 插件：把 QQ 会话映射成 DSH Session。
 
 设置页右上角显示当前 DSH 进程加载的插件版本（`插件 vX.Y.Z`），刷新页面即可确认是否已加载新版本。
 
+## 工作区与会话切换（DSH 0.3）
+
+回环 HTTP 新增三个需要 `x-bridge-token` 的路由：`POST /workspaces`、`POST /workspace-sessions`、`POST /switch-workspace`，请求体带 `convKey`。它们读取 Host 的 `workspaceRegistry.list()`，通过 `sessionController.create({ cwd })` 创建会话并 `workspace.attachSession(sessionId)` 挂入真实工作区；不会根据目录名猜分组。`/switch` 的 `{ target }` 可传序号、标题或 session id，响应会带 `workspace` 信息。
+
+状态文件的可选 `scopes` 字段记录每个 QQ 对话当前选中的工作区（`id/title/path`），缺省时兼容旧状态。`/reset` 不会丢掉这个选择。
+
 ## 配置（profile 条目 `qq-bridge` 的 config）
 
 | 键 | 默认 | 说明 |

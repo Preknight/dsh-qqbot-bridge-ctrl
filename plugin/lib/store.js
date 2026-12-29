@@ -7,7 +7,7 @@ import { dirname } from 'node:path'
 
 /** Empty mapping document. */
 function emptyState() {
-  return { version: 1, conversations: {}, sessions: {}, approvalTargets: {}, returns: {} }
+  return { version: 1, conversations: {}, sessions: {}, approvalTargets: {}, returns: {}, scopes: {} }
 }
 
 export class ConversationStore {
@@ -31,6 +31,7 @@ export class ConversationStore {
           sessions: { ...(parsed.sessions ?? {}) },
           approvalTargets: { ...(parsed.approvalTargets ?? {}) },
           returns: { ...(parsed.returns ?? {}) },
+          scopes: { ...(parsed.scopes ?? {}) },
         }
       }
     } catch (error) {
@@ -41,7 +42,30 @@ export class ConversationStore {
 
   /** Session bound to one QQ conversation, if any. */
   sessionOf(convKey) {
-    return this.#data.conversations[convKey]
+  return this.#data.conversations[convKey]
+  }
+
+  /** Explicit DSH workspace chosen for a conversation (survives /新会话). */
+  scopeOf(convKey) {
+    const value = this.#data.scopes[convKey]
+    if (value === null || typeof value !== 'object' || typeof value.path !== 'string' || value.path === '') return undefined
+    return { id: String(value.id ?? ''), title: String(value.title ?? ''), path: value.path }
+  }
+
+  /** Remember the workspace new sessions of this conversation should join. */
+  async setScope(convKey, scope) {
+    if (scope === null || typeof scope !== 'object' || typeof scope.path !== 'string' || scope.path === '') {
+      delete this.#data.scopes[convKey]
+    } else {
+      this.#data.scopes[convKey] = { id: String(scope.id ?? ''), title: String(scope.title ?? ''), path: scope.path }
+    }
+    await this.#flush()
+  }
+
+  /** Forget an explicit workspace choice (auto-group or an ungrouped session takes over). */
+  async clearScope(convKey) {
+    delete this.#data.scopes[convKey]
+    await this.#flush()
   }
 
   /** QQ conversation owning one Session, if any. */

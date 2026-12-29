@@ -171,12 +171,31 @@ class BridgeClient:
             payload={"approvalId": approval_id, "decision": decision},
         )
 
-    async def switch_session(self, conv_key: str, session_id: str) -> Dict[str, Any]:
-        """Rebind one QQ conversation onto another existing Session ("" = go back)."""
+    async def switch_session(self, conv_key: str, session_id: str = "", *, target: str = "") -> Dict[str, Any]:
+        """Rebind onto another existing Session ("" = go back; target = seq/title/id)."""
+        payload: Dict[str, Any] = {"convKey": conv_key, "sessionId": session_id}
+        if target:
+            payload["target"] = target
         return await self._request(
             "POST",
             "/switch",
-            payload={"convKey": conv_key, "sessionId": session_id},
+            payload=payload,
+        )
+
+    async def workspaces(self, conv_key: str) -> Dict[str, Any]:
+        """List DSH 0.3 Workspaces and the one currently selected for this chat."""
+        return await self._request("POST", "/workspaces", payload={"convKey": conv_key})
+
+    async def workspace_sessions(self, conv_key: str) -> Dict[str, Any]:
+        """List Sessions inside the chat's currently selected workspace."""
+        return await self._request("POST", "/workspace-sessions", payload={"convKey": conv_key})
+
+    async def switch_workspace(self, conv_key: str, target: str) -> Dict[str, Any]:
+        """Switch this chat to a Workspace (seq/title/id/path) with a fresh Session."""
+        return await self._request(
+            "POST",
+            "/switch-workspace",
+            payload={"convKey": conv_key, "target": target},
         )
 
     async def sessions(self) -> Dict[str, Any]:

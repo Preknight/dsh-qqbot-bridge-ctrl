@@ -79,8 +79,10 @@ LINK_COMMANDS = {"/链接", "/邀请", "/invite", "邀请链接"}
 SHOT_COMMANDS = {"/截图", "/screenshot", "/shot", "截图"}
 WINDOW_COMMANDS = {"/窗口", "/windows", "窗口"}
 SESSION_COMMANDS = {"/会话", "/sessions", "会话", "/当前会话"}
-SWITCH_COMMANDS = {"/切会话", "/切换", "/switch", "切会话"}
+SWITCH_COMMANDS = {"/切会话", "/switch", "切会话"}
+WORKSPACE_COMMANDS = {"/切换", "/工作区", "/workspace", "/ws", "切换工作区"}
 BACK_COMMANDS = {"/切回", "/返回", "/back", "切回"}
+GROUP_COMMANDS = {"/分组"}
 USAGE_COMMANDS = {"/花费", "/用量", "/token", "/usage", "/cost", "花费", "用量"}
 # /指令 与 /commands 归 DSH 指令列表（下面 handle_extra_command 里那条分支），不再和菜单混用
 MENU_COMMANDS = {"/菜单", "/面板", "/menu", "菜单"}
@@ -91,8 +93,21 @@ URGENT_EVENTS = {"approval", "notice"}
 # non-owners may not run them (checked inside handle_extra_command).
 OWNER_ONLY_COMMANDS = (
     SHOT_COMMANDS | WINDOW_COMMANDS | USAGE_COMMANDS | SESSION_COMMANDS
-    | SWITCH_COMMANDS | BACK_COMMANDS | STATE_COMMANDS | LINK_COMMANDS | POOL_COMMANDS
+    | SWITCH_COMMANDS | WORKSPACE_COMMANDS | BACK_COMMANDS | STATE_COMMANDS | LINK_COMMANDS | POOL_COMMANDS
 )
+# 这些是本机桥接自己的指令，必须直接交给 handle_extra_command，
+# 不能先投给 DSH 的命令运行时（否则带参数的 /会话 2、/切换 2 会被当成未知斜杠命令）。
+BRIDGE_NATIVE_HEADS = {"/pr", "/指令", "/commands"} | {
+    item
+    for group in (
+        RESET_COMMANDS, HELP_COMMANDS, BIND_COMMANDS, STATE_COMMANDS, LINK_COMMANDS,
+        SHOT_COMMANDS, WINDOW_COMMANDS, SESSION_COMMANDS, SWITCH_COMMANDS,
+        WORKSPACE_COMMANDS, GROUP_COMMANDS, BACK_COMMANDS, USAGE_COMMANDS,
+        MENU_COMMANDS, RECALL_COMMANDS, POOL_COMMANDS,
+    )
+    for item in group
+    if item.startswith("/")
+}
 
 CAPTURE_SCRIPT = ROOT.parent / "tools" / "window-capture.ps1"
 SHOT_DIR = ROOT.parent / "shots"
@@ -587,11 +602,12 @@ COMMAND_SPECS: Tuple[Tuple[str, Tuple[str, ...], str, bool], ...] = (
     ("帮助", ("/帮助", "/help", "/dsh", "帮助", "help"), "用法与全部指令", False),
     ("菜单", ("/菜单", "/面板", "/menu", "菜单"), "消息内按钮面板", False),
     ("状态", ("/状态", "/status", "状态"), "授权、会话、桥接状态", True),
-    ("会话", ("/会话", "/sessions", "/当前会话", "会话"), "当前绑定与可切会话", True),
+    ("切换工作区", ("/切换", "/工作区", "/workspace", "/ws"), "列 DSH 工作区并选择（序号/标题/路径）", True),
+    ("会话", ("/会话", "/sessions", "/当前会话", "会话"), "列当前工作区的会话（带参数即切换）", True),
     ("新会话", ("/新会话", "/reset", "/重置", "/清空", "新会话", "reset", "重置", "清空上下文"), "清空上下文重开", True),
     ("花费", ("/花费", "/用量", "/token", "/usage", "/cost", "花费", "用量"), "本会话 token 用量", True),
     ("花费 全部", ("/花费 全部",), "最近所有会话用量", True),
-    ("切会话", ("/切会话", "/切换", "/switch", "切会话"), "切到指定会话（带 session id）", True),
+    ("切会话", ("/切会话", "/switch", "切会话"), "切到指定会话（序号/标题/session id）", True),
     ("切回", ("/切回", "/返回", "/back", "切回"), "回到原来的会话", True),
     ("截图", ("/截图", "/screenshot", "/shot", "截图"), "截本机窗口发给你", True),
     ("窗口", ("/窗口", "/windows", "窗口"), "列出可截图窗口", True),
@@ -599,7 +615,7 @@ COMMAND_SPECS: Tuple[Tuple[str, Tuple[str, ...], str, bool], ...] = (
     ("撤回", ("/撤回", "/recall", "撤回"), "撤回我发的或指定那条", False),
     ("链接", ("/链接", "/邀请", "/invite", "邀请链接"), "取 DSH 邀请链接", True),
     ("绑定", ("/绑定", "/绑定主人", "绑定主人"), "把自己绑成本会话主人", False),
-    ("分组", ("/分组", "/workspace", "/ws"), "迁移到独立工作区", True),
+    ("分组", ("/分组",), "按自动分组设置迁移/重绑到独立目录", True),
     ("指令", ("/指令", "/commands"), "DSH 侧指令列表", False),
 )
 
@@ -1663,30 +1679,61 @@ class DSHBot(Client):
         return "\n".join(lines)
 
     async def sessions_text(self, conv_key: str) -> str:
-        """Human-readable view of the current binding and the switchable Sessions."""
+        """会话列表按 DSH 工作区分组：只列出当前工作区，避免跨区误切。"""
         try:
-            data = await self.bridge.sessions()
+            data = await self.bridge.workspace_sessions(conv_key)
         except BridgeError as error:
             return f"取会话列表失败：{error}"
-        lines: List[str] = ["**当前 QQ 会话绑定**"]
-        for key, session_id in data.get("bound") or []:
-            mark = "（本会话）" if key == conv_key else ""
-            lines.append(f"· `{session_id}` ← {self.conv_label(key)}{mark}")
-        for key, session_id in data.get("returns") or []:
-            if key == conv_key:
-                lines.append(f"**可切回**：`{session_id}`（发 /切回）")
-        host = data.get("host") or {}
-        rows = host.get("sessions") or []
-        if rows:
-            lines.append(f"**DSH 会话**（来源 {host.get('source')}）")
-            for row in rows[:12]:
-                title = (row.get("title") or "").strip()
-                lines.append(f"· `{row.get('id')}` {title}".rstrip())
-        elif host.get("source") == "unavailable":
-            lines.append("（该 DSH 版本未暴露会话列表 API，可直接 /切会话 <session-id> 指定）")
-        if host.get("error"):
-            lines.append(f"（列表接口报错：{host['error']}）")
-        lines.append("用法：/切会话 <session-id> 切过去，/切回 回到原来的会话。")
+        if not data.get("ok"):
+            return f"取会话列表失败：{data.get('error') or '未知错误'}\n先发 /切换 选一个工作区。"
+        workspace = data.get("workspace") or {}
+        rows = data.get("sessions") or []
+        title = str(workspace.get("title") or "未命名工作区")
+        lines: List[str] = [f"**{title}** 里的会话", f"`{workspace.get('path')}`"]
+        if not rows:
+            lines.append("这个工作区还没有会话，直接发消息就会在这里新建。")
+        for row in rows[:15]:
+            session_id = str(row.get("id") or "")
+            name = str(row.get("title") or "").strip() or "未命名会话"
+            mark = "　← 当前" if row.get("current") else ""
+            lines.append(f"{row.get('index')}. {name}{mark}")
+            stamp = int(row.get("updatedAt") or 0)
+            when = time.strftime("%m-%d %H:%M", time.localtime(stamp / 1000)) if stamp > 0 else ""
+            state = "处理中" if row.get("running") else ""
+            detail = " · ".join(item for item in (f"`{session_id}`", when, state) if item)
+            if detail:
+                lines.append(f"   {detail}")
+        if len(rows) > 15:
+            lines.append(f"… 还有 {len(rows) - 15} 个；可用 /切会话 <完整 session id> 直达。")
+        lines.append("")
+        lines.append("`/会话 <序号|标题>` 切到已有会话（不继承上下文）；`/切回` 回上一个。")
+        lines.append("换工作区：`/切换`。")
+        return "\n".join(lines)
+
+    async def workspaces_text(self, conv_key: str) -> str:
+        """DSH 0.3 的工作区清单；工作区由 DSH 本体管理，这里不猜测目录。"""
+        try:
+            data = await self.bridge.workspaces(conv_key)
+        except BridgeError as error:
+            return f"取工作区列表失败：{error}"
+        if not data.get("ok"):
+            return f"取工作区列表失败：{data.get('error') or '未知错误'}"
+        rows = data.get("workspaces") or []
+        current = data.get("current") or {}
+        lines: List[str] = ["**DSH 工作区**"]
+        if not rows:
+            lines.append("DSH 里还没有工作区。先在 DSH 界面添加一个工作区，再发 /切换。")
+            return "\n".join(lines)
+        for row in rows:
+            mark = "　← 当前" if row.get("current") else ""
+            lines.append(f"{row.get('index')}. **{row.get('title') or '未命名工作区'}**{mark}")
+            lines.append(f"   `{row.get('path')}` · {int(row.get('sessionCount') or 0)} 个会话")
+        if not current:
+            lines.append("")
+            lines.append("当前 QQ 会话还没挂到任何工作区（未分组）。")
+        lines.append("")
+        lines.append("`/切换 <序号|标题|路径>` 选工作区并新开一个会话。")
+        lines.append("想接旧会话：选好工作区后发 `/会话`，再用 `/会话 <序号|标题>` 切过去。")
         return "\n".join(lines)
 
     async def handle_extra_command(self, conv_key: str, text: str, lowered: str, *, is_owner: bool = False) -> bool:
@@ -1722,8 +1769,62 @@ class DSHBot(Client):
             scope = parts[1].strip().lower() if len(parts) > 1 else ""
             await self.send_text(conv_key, await self.usage_text(conv_key, scope))
             return True
-        if lowered in SESSION_COMMANDS:
-            await self.send_text(conv_key, await self.sessions_text(conv_key))
+        if head in WORKSPACE_COMMANDS:
+            parts = text.split(maxsplit=1)
+            target = parts[1].strip() if len(parts) > 1 else ""
+            if not target:
+                await self.send_text(conv_key, await self.workspaces_text(conv_key))
+                return True
+            try:
+                result = await self.bridge.switch_workspace(conv_key, target)
+            except BridgeError as error:
+                await self.send_text(conv_key, f"切换工作区失败：{error}")
+                return True
+            if not result.get("ok"):
+                await self.send_text(
+                    conv_key,
+                    f"切换工作区失败：{result.get('error') or '未知错误'}\n发 /切换 查看编号、标题和路径。",
+                )
+                return True
+            workspace = result.get("workspace") or {}
+            title = workspace.get("title") or "未命名工作区"
+            if result.get("already"):
+                await self.send_text(
+                    conv_key,
+                    f"已经在工作区 **{title}** 了。\n`{workspace.get('path')}`\n"
+                    f"当前会话：`{result.get('sessionId')}`\n看/换这个工作区里的旧会话：/会话",
+                )
+                return True
+            lines = [
+                f"已切到工作区 **{title}**",
+                f"`{workspace.get('path')}`",
+                f"已新开会话：`{result.get('sessionId')}`（不带旧会话上下文）",
+            ]
+            if result.get("previous"):
+                lines.append("原来那个会话还在，发 /切回 可以回去。")
+            lines.append("直接发消息就会在这个工作区里聊；要接旧会话发 /会话。")
+            await self.send_text(conv_key, "\n".join(lines))
+            return True
+        if lowered in SESSION_COMMANDS or head in SESSION_COMMANDS:
+            parts = text.split(maxsplit=1)
+            target = parts[1].strip() if len(parts) > 1 else ""
+            if not target:
+                await self.send_text(conv_key, await self.sessions_text(conv_key))
+                return True
+            try:
+                result = await self.bridge.switch_session(conv_key, target=target)
+            except BridgeError as error:
+                await self.send_text(conv_key, f"切换失败：{error}")
+                return True
+            if not result.get("ok"):
+                await self.send_text(conv_key, f"切换失败：{result.get('error') or '未知错误'}\n发 /会话 查看可选会话。")
+                return True
+            workspace = result.get("workspace") or {}
+            where = f"（工作区：{workspace.get('title')}）" if workspace else "（未分组）"
+            await self.send_text(
+                conv_key,
+                f"已切到会话 `{result.get('sessionId')}`{where}；从现在起消息都进这个会话。\n继续原来的工作发 /切回。",
+            )
             return True
         if lowered in BACK_COMMANDS:
             try:
@@ -1731,22 +1832,32 @@ class DSHBot(Client):
             except BridgeError as error:
                 await self.send_text(conv_key, f"切回失败：{error}")
                 return True
-            await self.send_text(conv_key, f"已切回 `{result.get('sessionId')}`，消息重新进原会话。")
+            if not result.get("ok"):
+                await self.send_text(conv_key, f"切回失败：{result.get('error') or '未知错误'}")
+                return True
+            workspace = result.get("workspace") or {}
+            where = f"（工作区：{workspace.get('title')}）" if workspace else "（未分组）"
+            await self.send_text(conv_key, f"已切回 `{result.get('sessionId')}`{where}，消息重新进原会话。")
             return True
         if lowered.split(" ", 1)[0] in SWITCH_COMMANDS:
             parts = text.split(maxsplit=1)
             target = parts[1].strip() if len(parts) > 1 else ""
             if not target:
-                await self.send_text(conv_key, "用法：/切会话 <session-id>\n先发 /会话 看有哪些可选。")
+                await self.send_text(conv_key, "用法：/切会话 <序号|标题|session-id>\n先发 /会话 看当前工作区有哪些可选。")
                 return True
             try:
-                result = await self.bridge.switch_session(conv_key, target)
+                result = await self.bridge.switch_session(conv_key, target=target)
             except BridgeError as error:
                 await self.send_text(conv_key, f"切换失败：{error}")
                 return True
+            if not result.get("ok"):
+                await self.send_text(conv_key, f"切换失败：{result.get('error') or '未知错误'}\n发 /会话 查看可选会话。")
+                return True
+            workspace = result.get("workspace") or {}
+            where = f"（工作区：{workspace.get('title')}）" if workspace else "（未分组）"
             await self.send_text(
                 conv_key,
-                f"已切到 `{result.get('sessionId')}`；从现在起消息都进这个会话，\n要继续原来的工作发 /切回。",
+                f"已切到 `{result.get('sessionId')}`{where}；从现在起消息都进这个会话，\n要继续原来的工作发 /切回。",
             )
             return True
         if lowered.split(" ", 1)[0] in RECALL_COMMANDS:
@@ -4540,7 +4651,7 @@ class DSHBot(Client):
         if lowered in HELP_COMMANDS:
             await self.send_text(conv_key, self.help_text())
             return
-        if lowered in ("/分组", "/workspace", "/ws"):
+        if lowered in GROUP_COMMANDS:
             if not is_owner:
                 await self.send_text(conv_key, "这条指令只有主人能用。")
                 return
@@ -4581,7 +4692,7 @@ class DSHBot(Client):
             lines.append("直接用 /<名字> 就能执行（转给 DSH 官方命令通道）")
             await self.send_text(conv_key, chr(10).join(lines))
             return
-        if lowered.startswith("/") and lowered not in ("/pr", "/分组"):
+        if lowered.startswith("/") and lowered.split(" ", 1)[0] not in BRIDGE_NATIVE_HEADS:
             try:
                 result = await self.bridge.run_command(conv_key, text.strip())
             except Exception:  # noqa: BLE001 - unknown command must fall through, never crash
@@ -4793,7 +4904,7 @@ class DSHBot(Client):
         if lowered in HELP_COMMANDS:
             await self.send_text(conv_key, self.help_text())
             return
-        if lowered in ("/分组", "/workspace", "/ws"):
+        if lowered in GROUP_COMMANDS:
             try:
                 result = await self.bridge.rebind(conv_key, self.rt_bool("auto_group", True), self.rt_str("auto_group_root", ""))
             except BridgeError as error:
@@ -4831,7 +4942,7 @@ class DSHBot(Client):
             lines.append("直接用 /<名字> 就能执行（转给 DSH 官方命令通道）")
             await self.send_text(conv_key, chr(10).join(lines))
             return
-        if lowered.startswith("/") and lowered not in ("/pr", "/分组"):
+        if lowered.startswith("/") and lowered.split(" ", 1)[0] not in BRIDGE_NATIVE_HEADS:
             try:
                 result = await self.bridge.run_command(conv_key, text.strip())
             except Exception:  # noqa: BLE001 - unknown command must fall through, never crash

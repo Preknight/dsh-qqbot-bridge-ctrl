@@ -588,6 +588,145 @@ export function apply(ctx, rawConfig) {
     } catch (error) { /* 读不到就当未分组 */ }
     return undefined
   }
+  // DSH 0.3 的 WorkspaceRegistry 是唯一真源：选择、列表、归属都现场读取，
+  // 不在插件里另存一份会过期的目录缓存。index 只在单次响应内有意义。
+  const workspaceRows = () => {
+    const registry = serviceOf('workspaceRegistry')
+    if (registry === undefined || typeof registry.list !== 'function') return undefined
+    try {
+      return registry.list()
+        .filter(workspace => workspace !== null && typeof workspace === 'object' && typeof workspace.path === 'string' && workspace.path !== '')
+        .map((workspace, at) => ({
+          index: at + 1,
+          id: String(workspace.id ?? ''),
+          title: String(workspace.title ?? basename(workspace.path)),
+          path: workspace.path,
+          sessionIds: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.map(String) : [],
+        }))
+    } catch (error) {
+      log(`workspace list failed: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
+  }
+
+  const stripChoice = (raw) => String(raw ?? '').trim().replace(/^["'“”]+|["'“”]+$/g, '').trim()
+
+  const sameWorkspacePath = (left, right) => {
+    if (typeof left !== 'string' || typeof right !== 'string' || left === '' || right === '') return false
+    try { return samePath(resolve(left), resolve(right)) } catch (error) { return samePath(left, right) }
+  }
+
+  const publicWorkspace = (row) => ({
+    index: row.index,
+    id: row.id,
+    title: row.title,
+    path: row.path,
+    sessionCount: row.sessionIds.length,
+  })
+
+  // 当前工作区：优先用已绑定会话的真实归属；刚 /新会话 解绑但尚未发消息时，
+  // 用持久化的 scopes[convKey] 兜底。这样重启 DSH 也不会丢选择。
+  const currentWorkspaceOf = (convKey, rows) => {
+    const bound = store.sessionOf(convKey)
+    if (bound !== undefined) {
+      const owner = rows.find(row => row.sessionIds.includes(String(bound)))
+      if (owner !== undefined) return owner
+    }
+    const scope = store.scopeOf(convKey)
+    if (scope === undefined) return undefined
+    return rows.find(row => (scope.id !== '' && row.id === scope.id) || sameWorkspacePath(row.path, scope.path))
+  }
+
+  const rememberWorkspace = async (convKey, row) => {
+    if (row === undefined) await store.clearScope(convKey)
+    else await store.setScope(convKey, { id: row.id, title: row.title, path: row.path })
+  }
+
+  // 新会话的落地目录：显式选择的工作区优先于旧的自动分组目录；
+  // 工作区已被 DSH 删除时清掉失效 scope，回落到原有 autoGroup 逻辑。
+  const targetDirFor = async (convKey, overrides) => {
+    const scope = store.scopeOf(convKey)
+    if (scope !== undefined) {
+      const rows = workspaceRows()
+      if (rows === undefined) return scope.path
+      const row = rows.find(item => (scope.id !== '' && item.id === scope.id) || sameWorkspacePath(item.path, scope.path))
+      if (row !== undefined) return row.path
+      log(`workspace scope gone for ${convKey} (${scope.path}); clearing it`)
+      await store.clearScope(convKey)
+    }
+    return await workspaceFor(convKey, overrides)
+  }
+
+  // 显式选中的工作区一定挂载；其余沿用 autoGroup 语义：
+  // 开着 autoGroup 时，即使落在默认 cwd 也要挂（DSH 0.3 的 create({cwd}) 不会自动归组）；
+  // 用户明确关掉 autoGroup 且没选过工作区时，保持“不分组”的原行为。
+  const shouldAttachNewSession = (convKey, targetDir, overrides) => {
+    const scope = store.scopeOf(convKey)
+    if (scope !== undefined && sameWorkspacePath(scope.path, targetDir)) return true
+    return (overrides?.autoGroup ?? config.autoGroup) === true
+  }
+
+  const resolveWorkspaceChoice = (rows, raw) => {
+    const target = stripChoice(raw)
+    if (target === '') return { error: '请指定工作区序号、标题或路径（发 /切换 看列表）' }
+    if (/^\d+$/.test(target)) {
+      const index = Number(target)
+      const row = rows.find(item => item.index === index)
+      return row === undefined ? { error: `没有第 ${index} 个工作区（当前 ${rows.length} 个）` } : { row }
+    }
+    const exactId = rows.find(item => item.id === target)
+    if (exactId !== undefined) return { row: exactId }
+    const byPath = rows.find(item => sameWorkspacePath(item.path, target))
+    if (byPath !== undefined) return { row: byPath }
+    const wanted = target.toLowerCase()
+    const byTitle = rows.filter(item => item.title.trim().toLowerCase() === wanted)
+    if (byTitle.length === 1) return { row: byTitle[0] }
+    if (byTitle.length > 1) return { error: `有 ${byTitle.length} 个工作区都叫“${target}”，请改用序号或路径` }
+    return { error: `找不到工作区“${target}”（发 /切换 看列表）` }
+  }
+
+  // 工作区里的会话：Host 的 list 负责排序和标题，registry.sessionIds 负责归属。
+  // cwd 相同但尚未写入 sessionIds 的刚建会话也纳入；已挂载的 id 即使列表暂时
+  // 还没追上也不丢，方便用户立刻看到并切回。
+  const sessionsOfWorkspace = (workspace, hostRows) => {
+    const ordered = []
+    const seen = new Set()
+    for (const row of hostRows) {
+      if (!workspace.sessionIds.includes(row.id) && !sameWorkspacePath(row.cwd, workspace.path)) continue
+      if (seen.has(row.id)) continue
+      seen.add(row.id)
+      ordered.push(row)
+    }
+    for (const id of workspace.sessionIds) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      ordered.push({ id, title: '', cwd: workspace.path, updatedAt: 0, running: false, blank: false, agentAvailable: false })
+    }
+    return ordered
+  }
+
+  const resolveSessionChoice = (workspace, hostRows, raw) => {
+    const target = stripChoice(raw)
+    if (target === '') return { error: '请指定会话序号、标题或 session id' }
+    const direct = hostRows.find(row => row.id === target)
+    if (direct !== undefined) return { row: direct }
+    if (workspace === undefined) return { error: '还没有选定工作区，先发 /切换 选择工作区' }
+    const rows = sessionsOfWorkspace(workspace, hostRows)
+    if (/^\d+$/.test(target)) {
+      const index = Number(target)
+      return rows[index - 1] === undefined
+        ? { error: `当前工作区只有 ${rows.length} 个会话` }
+        : { row: rows[index - 1] }
+    }
+    const wanted = target.toLowerCase()
+    const exact = rows.filter(row => String(row.title ?? '').trim().toLowerCase() === wanted)
+    if (exact.length === 1) return { row: exact[0] }
+    if (exact.length > 1) return { error: `有 ${exact.length} 个会话都叫“${target}”，请改用序号或 session id` }
+    const partial = rows.filter(row => String(row.title ?? '').trim().toLowerCase().includes(wanted))
+    if (partial.length === 1) return { row: partial[0] }
+    if (partial.length > 1) return { error: `“${target}”匹配到多个会话，请写全标题或用序号 / session id` }
+    return { error: `当前工作区里找不到会话“${target}”（发 /会话 看列表）` }
+  }
   // 提问通道：pending 表 + QQ 卡片投递（单题单选；多题/多选下一步）
   const questionPending = new Map()
   const sessionToConv = new Map()
@@ -813,15 +952,27 @@ export function apply(ctx, rawConfig) {
       if (typeof fn !== 'function') continue
       try {
         const value = await fn.call(controller, {})
-        const rows = Array.isArray(value) ? value : (Array.isArray(value?.sessions) ? value.sessions : [])
+        // 0.3 SessionController.list returns { items: SessionSummary[] };
+        // older builds returned a bare array / { sessions }. Accept all three.
+        const rows = Array.isArray(value)
+          ? value
+          : (Array.isArray(value?.items) ? value.items : (Array.isArray(value?.sessions) ? value.sessions : []))
         return {
           source: method,
           sessions: rows
-            .map(row => ({
-              id: String(row?.sessionId ?? row?.id ?? ''),
-              title: String(row?.title ?? row?.name ?? ''),
-              cwd: String(row?.cwd ?? ''),
-            }))
+            .map(row => {
+              const id = String(row?.sessionId ?? row?.id ?? '')
+              const live = row?.agentAvailable === true
+              return {
+                id,
+                title: String(row?.title ?? row?.name ?? (live ? titleOf(id) : '') ?? ''),
+                cwd: String(row?.cwd ?? ''),
+                updatedAt: Number(row?.updatedAt ?? row?.lastPromptAt ?? 0) || 0,
+                running: row?.running === true,
+                blank: row?.blank === true,
+                agentAvailable: live,
+              }
+            })
             .filter(row => row.id !== ''),
         }
       } catch (error) {
@@ -1016,24 +1167,123 @@ export function apply(ctx, rawConfig) {
       log(`conversation reset: ${convKey}`)
       return { ok: true, convKey }
     },
+    /** List DSH's real Workspaces (0.3 WorkspaceRegistry) and this chat's current one. */
+    workspaces: async (body) => {
+      await ready
+      const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
+      const rows = workspaceRows()
+      if (rows === undefined) return { ok: false, error: 'DSH 工作区服务不可用（需要提供 WorkspaceRegistry 的 DSH 0.3+）' }
+      const current = convKey === '' ? undefined : currentWorkspaceOf(convKey, rows)
+      return {
+        ok: true,
+        current: current === undefined ? null : publicWorkspace(current),
+        workspaces: rows.map(row => ({ ...publicWorkspace(row), current: current !== undefined && row.index === current.index })),
+      }
+    },
+    /** Sessions inside the chat's selected workspace, ordered by Host activity. */
+    'workspace-sessions': async (body) => {
+      await ready
+      const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
+      if (convKey === '') return { ok: false, error: 'convKey required' }
+      const rows = workspaceRows()
+      if (rows === undefined) return { ok: false, error: 'DSH 工作区服务不可用（需要提供 WorkspaceRegistry 的 DSH 0.3+）' }
+      const workspace = currentWorkspaceOf(convKey, rows)
+      if (workspace === undefined) return { ok: false, error: '还没有选定 DSH 工作区，先发 /切换 选择' }
+      const host = await listSessions()
+      if (host.error !== undefined) return { ok: false, error: '会话列表不可用：' + host.error }
+      const bound = store.sessionOf(convKey)
+      return {
+        ok: true,
+        workspace: publicWorkspace(workspace),
+        currentSessionId: bound ?? '',
+        sessions: sessionsOfWorkspace(workspace, host.sessions).map((row, at) => ({
+          index: at + 1,
+          id: row.id,
+          title: row.title ?? '',
+          updatedAt: row.updatedAt ?? 0,
+          running: row.running === true,
+          blank: row.blank === true,
+          current: bound !== undefined && row.id === String(bound),
+        })),
+      }
+    },
+    /** Choose a workspace (index/title/id/path) and start a new Session inside it. */
+    'switch-workspace': async (body) => {
+      await ready
+      const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
+      if (convKey === '') return { ok: false, error: 'convKey required' }
+      const sessionController = host.sessionController
+      if (sessionController === undefined) return { ok: false, error: 'sessionController unavailable' }
+      const rows = workspaceRows()
+      if (rows === undefined) return { ok: false, error: 'DSH 工作区服务不可用（需要提供 WorkspaceRegistry 的 DSH 0.3+）' }
+      const choice = resolveWorkspaceChoice(rows, body?.target)
+      if (choice.error !== undefined) return { ok: false, error: choice.error }
+      const workspace = choice.row
+      const previous = store.sessionOf(convKey)
+      if (previous !== undefined && currentWorkspaceOf(convKey, rows)?.id === workspace.id && workspace.sessionIds.includes(String(previous))) {
+        return { ok: true, already: true, convKey, sessionId: previous, previous, workspace: publicWorkspace(workspace) }
+      }
+      let sessionId = ''
+      try {
+        const created = await sessionController.create({ cwd: workspace.path })
+        sessionId = String(created?.sessionId ?? '')
+      } catch (error) {
+        return { ok: false, error: 'create failed: ' + (error instanceof Error ? error.message : String(error)) }
+      }
+      if (sessionId === '') return { ok: false, error: 'create failed: Host 没有返回 sessionId' }
+      // create({cwd}) 不会自动建立侧栏分组；始终走进程内 attach（连默认 cwd 也挂）。
+      const attached = await attachWorkspace(sessionId, workspace.path)
+      if (!attached.ok) return { ok: false, error: `新会话已创建，但挂入工作区失败：${attached.reason}` }
+      await store.switchTo(convKey, sessionId)
+      await rememberWorkspace(convKey, workspace)
+      sessionToConv.set(sessionId, convKey)
+      workspaceEnsured.add(convKey)
+      contexts.delete(convKey)
+      log(`workspace switched: ${convKey} → ${workspace.title} (${workspace.path}), session=${sessionId}, was=${previous ?? 'none'}`)
+      return { ok: true, already: false, convKey, sessionId, previous: previous ?? '', workspace: publicWorkspace(workspace) }
+    },
     /** Move one QQ conversation onto another existing Session ('' = go back). */
     switch: async (body) => {
       await ready
       const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
-      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+      const rawSessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+      const target = typeof body?.target === 'string' ? stripChoice(body.target) : ''
       if (convKey === '') return { ok: false, error: 'convKey required' }
-      if (sessionId === '') {
+      const rows = workspaceRows() ?? []
+      if (rawSessionId === '' && target === '') {
         const restored = await store.switchBack(convKey)
         if (restored === undefined) return { ok: false, error: '没有可切回的会话' }
         contexts.delete(convKey)
+        workspaceEnsured.delete(convKey)
+        const restoredWorkspace = rows.find(row => row.sessionIds.includes(String(restored)))
+        await rememberWorkspace(convKey, restoredWorkspace)
         log(`switched back: ${convKey} → ${restored}`)
-        return { ok: true, convKey, sessionId: restored }
+        return { ok: true, convKey, sessionId: restored, workspace: restoredWorkspace === undefined ? null : publicWorkspace(restoredWorkspace), cwd: restoredWorkspace?.path ?? '' }
+      }
+      let sessionId = rawSessionId
+      if (sessionId === '') {
+        const host = await listSessions()
+        if (host.error !== undefined) return { ok: false, error: '会话列表不可用：' + host.error }
+        const workspace = currentWorkspaceOf(convKey, rows)
+        const picked = resolveSessionChoice(workspace, host.sessions, target)
+        if (picked.error !== undefined) return { ok: false, error: picked.error }
+        sessionId = picked.row.id
       }
       const previous = store.sessionOf(convKey)
       await store.switchTo(convKey, sessionId)
       contexts.delete(convKey)
+      workspaceEnsured.delete(convKey)
+      const owner = rows.find(row => row.sessionIds.includes(String(sessionId)))
+      await rememberWorkspace(convKey, owner)
       log(`switched: ${convKey} → ${sessionId} (was ${previous ?? 'none'})`)
-      return { ok: true, convKey, sessionId, previous: previous ?? '' }
+      return {
+        ok: true,
+        convKey,
+        sessionId,
+        previous: previous ?? '',
+        workspace: owner === undefined ? null : publicWorkspace(owner),
+        cwd: owner?.path ?? '',
+      }
     },
     sessions: async () => {
       await ready
@@ -1096,7 +1346,7 @@ export function apply(ctx, rawConfig) {
       if (sessionController === undefined) return { ok: false, error: 'sessionController unavailable' }
 
       const wsOverrides = { autoGroup: body?.autoGroup ?? body?.auto_group, autoGroupRoot: body?.autoGroupRoot ?? body?.auto_group_root }
-      const targetDir = await workspaceFor(convKey, wsOverrides)
+      const targetDir = await targetDirFor(convKey, wsOverrides)
       let sessionId = store.sessionOf(convKey)
       let freshSession = false
       if (sessionId !== undefined && !(await sessionAlive(sessionId))) {
@@ -1137,7 +1387,9 @@ export function apply(ctx, rawConfig) {
         log(`session created: ${convKey} → ${sessionId}`)
         // create({cwd}) 只设了工作目录，不会把会话挂进 workspace（侧栏仍显示未分组）；
         // 进程内 attach（不要绕 HTTP：0.3.0-rc1 起回环路由 401）。
-        if (targetDir !== config.cwd) {
+        // autoGroup 开着或用户选过工作区时，即使目录等于 config.cwd 也挂：
+        // create({cwd}) 本身不建侧栏分组。显式关掉 autoGroup 则保持不分组。
+        if (shouldAttachNewSession(convKey, targetDir, wsOverrides)) {
           const attached = await attachWorkspace(sessionId, targetDir)
           if (attached.ok) log(`auto-group attached ${convKey} to workspace ${targetDir}`)
           else log(`auto-group attach failed (${convKey}): ${attached.reason}`)
@@ -1200,10 +1452,8 @@ export function apply(ctx, rawConfig) {
           sessionToConv.set(String(sessionId), convKey)
           workspaceEnsured.add(convKey)
           log(`session recreated after a stale binding: ${convKey} → ${sessionId}`)
-          if (targetDir !== config.cwd) {
-            const attached = await attachWorkspace(sessionId, targetDir)
-            if (!attached.ok) log(`auto-group attach failed (${convKey}): ${attached.reason}`)
-          }
+          const attached = await attachWorkspace(sessionId, targetDir)
+          if (!attached.ok) log(`auto-group attach failed (${convKey}): ${attached.reason}`)
           await sendPrompt(sessionId)
         }
       } finally {
@@ -1226,6 +1476,7 @@ export function apply(ctx, rawConfig) {
       if (existing !== undefined && samePath(workspacePathOfSession(existing), dir)) {
         const attached = await attachWorkspace(existing, dir)
         workspaceEnsured.add(convKey)
+        await store.clearScope(convKey)
         if (!attached.ok) log(`rebind attach failed (${convKey}): ${attached.reason}`)
         return { ok: true, sessionId: existing, cwd: dir, moved: true, already: true }
       }
@@ -1233,6 +1484,7 @@ export function apply(ctx, rawConfig) {
         const moved = await moveSessionTo(existing, dir)
         if (moved.ok) {
           workspaceEnsured.add(convKey)
+          await store.clearScope(convKey)
           return { ok: true, sessionId: existing, cwd: dir, moved: true, sandbox: moved.sandbox }
         }
         fallbackReason = String(moved.reason || 'move failed')
@@ -1245,10 +1497,9 @@ export function apply(ctx, rawConfig) {
         sessionToConv.set(String(sessionId), convKey)
         workspaceEnsured.add(convKey)
         // create 只设 cwd，不会挂进 workspace；进程内 attach 一次，侧栏才显示为已分组
-        if (dir !== config.cwd) {
-          const attached = await attachWorkspace(sessionId, dir)
-          if (!attached.ok) log(`rebind attach failed (${convKey}): ${attached.reason}`)
-        }
+        const attached = await attachWorkspace(sessionId, dir)
+        if (!attached.ok) log(`rebind attach failed (${convKey}): ${attached.reason}`)
+        await store.clearScope(convKey)
         return { ok: true, sessionId, cwd: dir, moved: false, fallbackReason, previous: body?.previous || null }
       } catch (error) {
         return { ok: false, error: 'create failed: ' + (error instanceof Error ? error.message : String(error)) }
@@ -1355,12 +1606,19 @@ export function apply(ctx, rawConfig) {
         // 还没聊过：先给这个 QQ 会话建 DSH 会话（自动工作区开启时自带独立目录），
         // 否则 /pr 没法把命令投递进去。
         try {
+          const permissionOverrides = { autoGroup: body?.autoGroup ?? body?.auto_group, autoGroupRoot: body?.autoGroupRoot ?? body?.auto_group_root }
+          const targetDir = await targetDirFor(convKey, permissionOverrides)
           const created = await sessionController.create({
-            cwd: await workspaceFor(convKey, { autoGroup: body?.autoGroup ?? body?.auto_group, autoGroupRoot: body?.autoGroupRoot ?? body?.auto_group_root }),
+            cwd: targetDir,
           })
           sessionId = String(created.sessionId)
           await store.bind(convKey, sessionId, typeof body?.approvalTarget === 'string' ? body.approvalTarget : undefined)
-        sessionToConv.set(String(sessionId), convKey)
+          sessionToConv.set(String(sessionId), convKey)
+          workspaceEnsured.add(convKey)
+          if (shouldAttachNewSession(convKey, targetDir, permissionOverrides)) {
+            const attached = await attachWorkspace(sessionId, targetDir)
+            if (!attached.ok) log(`permission bootstrap attach failed (${convKey}): ${attached.reason}`)
+          }
         } catch (error) {
           return { ok: false, error: 'create session failed: ' + (error instanceof Error ? error.message : String(error)) }
         }
