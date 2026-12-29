@@ -44,6 +44,14 @@ class StubBridge:
     async def pull(self, cursor, wait_ms):
         return {"cursor": 0, "events": []}
 
+    async def session_status(self, conv_key):
+        return {
+            "ok": True, "selected": True, "sessionId": "session-12345678", "title": "群聊会话",
+            "workspace": {"id": "w1", "title": "demo", "path": "C:\\demo"},
+            "model": {"provider": "p", "model": "m"}, "reasoningEffort": "high",
+            "permission": "workspace-write", "running": False, "contextTokens": 0, "contextWindow": 128000,
+        }
+
 
 def make_bot(owner_bound=True):
     config = dataclasses.replace(load_config(), debounce_s=0.02, debounce_max_s=0.05, ack_delay_s=0)

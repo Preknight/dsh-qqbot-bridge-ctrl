@@ -13,6 +13,7 @@ import aiohttp
 import argparse
 import asyncio
 import json
+import math
 import os
 import random
 import re
@@ -606,7 +607,7 @@ def parse_decision(text: str) -> Tuple[Optional[str], Optional[str]]:
 COMMAND_SPECS: Tuple[Tuple[str, Tuple[str, ...], str, bool], ...] = (
     ("帮助", ("/帮助", "/help", "/dsh", "帮助", "help"), "用法与全部指令", False),
     ("菜单", ("/菜单", "/面板", "/menu", "菜单"), "消息内按钮面板", False),
-    ("状态", ("/状态", "/status", "状态"), "授权、会话、桥接状态", True),
+    ("状态", ("/状态", "/status", "状态"), "控制目标状态：工作区、模型、思考、权限、运行与上下文", True),
     ("切换工作区", ("/切换", "/工作区", "/workspace", "/ws"), "列 DSH 工作区并选择（序号/标题/路径）", True),
     ("会话", ("/会话", "/sessions", "/当前会话", "会话"), "列当前工作区的会话（带参数即切换）", True),
     ("新会话", ("/新会话", "/reset", "/重置", "/清空", "新会话", "reset", "重置", "清空上下文"), "清空上下文重开", True),
@@ -1558,25 +1559,105 @@ class DSHBot(Client):
         return state
 
     async def status_text(self, conv_key: str) -> str:
-        """Human-facing summary of what the bot may do in this conversation."""
-        kind, _, openid = conv_key.partition(":")
-        lines = [f"**会话**：{self.conv_label(conv_key)}"]
-        if kind == "group":
-            state = await self.group_bot_state(openid)
-            scope = str(state.get("recv_msg_setting") or "unknown")
-            scope_text = {"all": "全量消息 ✅", "mention": "仅 @ 我", "unknown": "未知"}.get(scope, scope)
-            proactive = state.get("allow_proactive_msg")
-            proactive_text = "允许 ✅" if proactive is True else ("未开启" if proactive is False else "未知")
-            lines.append(f"**消息范围**：{scope_text}")
-            lines.append(f"**主动发言**：{proactive_text}")
-            if state.get("joined_at"):
-                lines.append(f"**入群时间**：{state['joined_at']}")
-            bound = openid in self.state.group_owners
-            lines.append(f"**群主绑定**：{'已绑定' if bound else '未绑定（群主可发 /绑定）'}")
+        """已归档桥接版式的控制目标状态：工作区、模型、思考、权限、运行与上下文。"""
+        try:
+            status = await self.bridge.session_status(conv_key)
+        except Exception as error:
+            status = {"ok": False, "error": str(error)}
+        lines = ["【控制目标状态】"]
+        if not isinstance(status, dict) or not status.get("ok"):
+            detail = status.get("error") if isinstance(status, dict) else ""
+            lines.append(f"读取控制目标状态失败：{detail or '桥接未返回状态'}")
+            return "\n".join(lines)
+        if not status.get("selected"):
+            lines.append("控制目标：未选中（请用 /会话 选择会话）")
+            scope = status.get("workspaceScope")
+            if isinstance(scope, dict):
+                lines.append(f"工作区作用域：{self._status_workspace_label(scope)}")
+            return "\n".join(lines)
+
+        session_id = str(status.get("sessionId") or "")
+        title = str(status.get("title") or "").strip() or self._status_short_id(session_id)
+        lines.append(f"控制目标：{title} ({self._status_short_id(session_id)})")
+        workspace = status.get("workspace")
+        if isinstance(workspace, dict):
+            lines.append(f"工作区：{self._status_workspace_label(workspace)}")
         else:
-            lines.append(f"**主人**：{'是' if openid == self.owner_openid else '不是'}")
-        lines.append(f"**会话已绑定 DSH**：{'是' if conv_key in self.targets else '本次进程内未活动'}")
+            lines.append("工作区：未分组")
+        model = status.get("model")
+        if isinstance(model, dict) and model.get("provider") and model.get("model"):
+            lines.append(f"模型：{model['provider']} / {model['model']}")
+        else:
+            lines.append("模型：未知")
+        effort = str(status.get("reasoningEffort") or "").strip()
+        lines.append(f"思考强度：{effort or '未设置'}")
+        lines.append(f"权限档位：{self._status_permission_label(str(status.get('permission') or ''))}")
+        lines.append(f"运行状态：{'运行中' if status.get('running') else '空闲'}")
+        lines.append(f"上下文用量：{self._status_usage(status)}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _status_format_tokens(value: Any) -> str:
+        """Token 紧凑格式，对齐归档版：<1k 原值 / <1M K / 否则 M。"""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return "0"
+        if not math.isfinite(number) or number <= 0:
+            return "0"
+
+        def scaled(candidate: float) -> str:
+            if candidate >= 100:
+                return str(int(math.floor(candidate + 0.5)))
+            return f"{math.floor(candidate * 10 + 0.5) / 10:g}"
+
+        if number < 1e3:
+            return str(int(number)) if number.is_integer() else str(number)
+        if number < 1e6:
+            return scaled(number / 1e3) + "K"
+        return scaled(number / 1e6) + "M"
+
+    @staticmethod
+    def _status_short_id(session_id: str) -> str:
+        if session_id.startswith("session-"):
+            rest = session_id[len("session-"):]
+            return session_id if len(rest) <= 4 else f"session-{rest[:4]}…"
+        return session_id if len(session_id) <= 4 else f"{session_id[:6]}…"
+
+    @staticmethod
+    def _status_workspace_label(workspace: Dict[str, Any]) -> str:
+        title = str(workspace.get("title") or "").strip()
+        path = str(workspace.get("path") or "").strip()
+        if title and path:
+            return path if title == path else f"{title} ({path})"
+        return path or title or str(workspace.get("id") or "未知工作区")
+
+    @staticmethod
+    def _status_permission_label(preset: str) -> str:
+        return {
+            "readonly": "只读 (read-only)",
+            "read-only": "只读 (read-only)",
+            "workspace-write": "编辑 (workspace-write)",
+            "edit": "编辑 (workspace-write)",
+            "danger-full-access": "完全 (danger-full-access)",
+            "yolo": "完全 (danger-full-access)",
+        }.get(preset, preset or "未知")
+
+    @classmethod
+    def _status_usage(cls, status: Dict[str, Any]) -> str:
+        used = status.get("contextTokens") or 0
+        try:
+            used_number = float(used)
+        except (TypeError, ValueError):
+            used_number = 0
+        if not math.isfinite(used_number) or used_number < 0:
+            used_number = 0
+        used_text = f"~{cls._status_format_tokens(used_number)}" if used_number > 0 else "0"
+        window = status.get("contextWindow")
+        if isinstance(window, (int, float)) and not isinstance(window, bool) and window > 0:
+            percent = min(100, int(math.floor((used_number / window) * 100 + 0.5)))
+            return f"{used_text} / {cls._status_format_tokens(window)} ({percent}%)"
+        return used_text
 
     async def _session_usage(self, session_id: str) -> Dict[str, Any]:
         """Run the Node usage reader; the Session log is multi-frame zstd."""

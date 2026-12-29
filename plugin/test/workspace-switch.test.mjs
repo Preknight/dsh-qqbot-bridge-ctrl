@@ -98,6 +98,8 @@ check(r.ok === false && created.length === 0, 'bad workspace index creates nothi
 r = await post('/switch-workspace', { convKey: conv, target: '2' })
 check(r.ok === true && r.already === false && r.pending === true && r.sessionId === '' && created.length === 0, 'selecting workspace 2 only records the selection and creates no blank session')
 check(r.workspace?.path === pathB && r.previous === '', 'selection response reports target and no previous binding')
+r = await post('/session-status', { convKey: conv })
+check(r.ok === true && r.selected === false && r.workspaceScope?.path === pathB, '/status is unselected while the chosen workspace waits for its first message')
 let saved = JSON.parse(await readFile(join(dataDir, 'state.json'), 'utf8'))
 check(saved.conversations[conv] === undefined && saved.scopes[conv].path === pathB, 'only the workspace scope is persisted before a real message')
 
@@ -110,6 +112,9 @@ check(r.ok === true && r.workspace?.path === pathB && r.sessions.length === 1 &&
 r = await post('/inbound', { convKey: conv, text: '第一条真实消息' })
 check(r.ok === true && r.sessionId === 's-new-1' && created.length === 1 && created[0]?.cwd === pathB, 'first real message lazily creates and binds a session in the selected workspace')
 check(wsB.sessionIds.includes('s-new-1'), 'lazily created session is attached even though cwd alone would not group it')
+r = await post('/session-status', { convKey: conv })
+check(r.ok === true && r.selected === true && r.sessionId === 's-new-1' && r.title === '新会话 1' && r.workspace?.path === pathB && r.workspace?.title === 'Beta', '/status reports the live binding and its real workspace after the first message')
+check(r.live === false && r.running === false && r.model === null && r.reasoningEffort === '' && r.permission === '', '/status degrades optional live fields safely when no Agent is resident')
 saved = JSON.parse(await readFile(join(dataDir, 'state.json'), 'utf8'))
 check(saved.conversations[conv] === 's-new-1' && saved.scopes[conv].path === pathB && saved.returns[conv] === undefined, 'inbound persists binding and scope without inventing a return session')
 
@@ -119,6 +124,8 @@ check(r.sessions[0].id === 's-new-1' && r.sessions[0].current === true && r.sess
 
 r = await post('/switch-workspace', { convKey: conv, target: '工作区甲' })
 check(r.ok === true && r.pending === true && r.sessionId === '' && r.previous === 's-new-1' && created.length === 1, 'selecting another workspace suspends the old binding without creating a replacement yet')
+r = await post('/session-status', { convKey: conv })
+check(r.ok === true && r.selected === false && r.workspaceScope?.path === pathA && r.sessionId === undefined, '/status does not present the old binding as selected after choosing a different workspace')
 saved = JSON.parse(await readFile(join(dataDir, 'state.json'), 'utf8'))
 check(saved.conversations[conv] === 's-new-1' && saved.scopes[conv].path === pathA, 'old binding stays intact while the new scope is pending')
 
@@ -144,6 +151,8 @@ check(r.ok === false && created.length === 2, 'unknown session target is rejecte
 
 r = await post('/switch', { convKey: conv, target: 's-old-b' })
 check(r.ok === true && r.sessionId === 's-old-b' && r.workspace?.path === pathB, 'full session id can jump across workspaces')
+r = await post('/session-status', { convKey: conv })
+check(r.ok === true && r.selected === true && r.sessionId === 's-old-b' && r.workspace?.path === pathB, '/status follows a direct cross-workspace session switch')
 saved = JSON.parse(await readFile(join(dataDir, 'state.json'), 'utf8'))
 check(saved.scopes[conv].path === pathB, 'direct cross-workspace session switch follows the session owner')
 
@@ -158,6 +167,8 @@ check(r.ok === true && r.already === true && r.pending === true && r.sessionId =
 
 r = await post('/reset', { convKey: conv })
 check(r.ok === true, 'reset unbinds the conversation')
+r = await post('/session-status', { convKey: conv })
+check(r.ok === true && r.selected === false && r.workspaceScope?.path === pathB, '/status stays unselected after /新会话 until the next message creates a session')
 saved = JSON.parse(await readFile(join(dataDir, 'state.json'), 'utf8'))
 check(saved.scopes[conv].path === pathB && saved.returns[conv] === undefined, 'reset keeps the chosen workspace scope and clears returns')
 

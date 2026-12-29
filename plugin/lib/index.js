@@ -1427,6 +1427,105 @@ export function apply(ctx, rawConfig) {
       await ready
       return { ok: true, bound: store.entries(), returns: store.returnEntries(), host: await listSessions() }
     },
+    /** Live control-target view for /状态: workspace, model, effort, permission, run state and context use. */
+    'session-status': async (body) => {
+      await ready
+      await settingsLoaded
+      const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
+      if (convKey === '') return { ok: false, error: 'convKey required' }
+      const rows = workspaceRows()
+      if (rows === undefined) return { ok: false, error: 'DSH 工作区服务不可用（需要提供 WorkspaceRegistry 的 DSH 0.3+）' }
+      const bound = store.sessionOf(convKey)
+      const desired = currentWorkspaceOf(convKey, rows)
+      const boundOwner = bound === undefined ? undefined : rows.find(row => row.sessionIds.includes(String(bound)))
+      // /切换 和 /新会话 解绑后都是懒建会话：旧绑定仍在 store 里供 /切回 使用，
+      // 但作用域已经换了，不能再把旧会话当成当前控制目标。
+      const pending = bound !== undefined && desired !== undefined && boundOwner?.id !== desired.id
+      if (bound === undefined || pending) {
+        return {
+          ok: true,
+          selected: false,
+          workspaceScope: desired === undefined ? null : { id: desired.id, title: desired.title, path: desired.path },
+        }
+      }
+
+      let title = titleOf(bound)
+      if (title === '') {
+        const listed = await listSessions()
+        title = listed.sessions.find(row => row.id === String(bound))?.title ?? ''
+      }
+      const controller = host.sessionController
+      let resolved
+      try {
+        if (controller !== undefined && typeof controller.resolveAgent === 'function') resolved = await controller.resolveAgent(bound)
+      } catch (error) {
+        log(`session status resolveAgent failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      const agent = resolved !== null && typeof resolved === 'object' ? resolved.agent : undefined
+      const live = agent !== undefined && agent !== null
+      let session = live ? agent.session : undefined
+      if (session === undefined) {
+        const sessions = serviceOf('sessions')
+        try {
+          session = sessions !== undefined && typeof sessions.get === 'function' ? sessions.get(bound) : undefined
+        } catch (error) {
+          session = undefined
+        }
+      }
+
+      const result = {
+        ok: true,
+        selected: true,
+        sessionId: String(bound),
+        title,
+        workspace: boundOwner === undefined ? null : { id: boundOwner.id, title: boundOwner.title, path: boundOwner.path },
+        model: null,
+        reasoningEffort: '',
+        permission: '',
+        live,
+        running: live ? agent.status !== 'idle' : false,
+      }
+      if (live) {
+        try {
+          const current = agent?.model?.current?.()
+          const provider = typeof current?.provider === 'string' ? current.provider.trim() : ''
+          const model = typeof current?.model === 'string' ? current.model.trim() : ''
+          if (provider !== '' && model !== '') result.model = { provider, model }
+          if (typeof current?.reasoningEffort === 'string') result.reasoningEffort = current.reasoningEffort.trim()
+        } catch (error) {
+          // A cold/model-less live Agent still has a useful status row.
+        }
+      }
+      const permissionService = serviceOf('permissionPresets') ?? host.permissionPresets
+      if (session !== undefined && permissionService !== undefined) {
+        try {
+          if (typeof permissionService.current === 'function') {
+            const active = permissionService.current(session)
+            if (typeof active === 'string') result.permission = active
+          }
+          if (result.permission === '' && typeof permissionService.defaultPreset === 'string' && live) {
+            result.permission = permissionService.defaultPreset
+          }
+        } catch (error) {
+          // Optional presentation field: unavailable permission service leaves it empty.
+        }
+      }
+      const meter = serviceOf('tokenMeter')
+      if (live && session !== undefined && meter !== undefined) {
+        try {
+          const pressure = typeof meter.contextPressure === 'function' ? await meter.contextPressure(session) : undefined
+          // contextPressure is the live context estimate; measure().totalTokens is
+          // billing/cumulative usage and can exceed the window many times over.
+          const used = Number(pressure?.pressureTokens)
+          if (Number.isFinite(used) && used >= 0) result.contextTokens = used
+          const windowSize = Number(pressure?.contextWindow)
+          if (Number.isFinite(windowSize) && windowSize > 0) result.contextWindow = windowSize
+        } catch (error) {
+          // Usage is optional; the rest of the status remains useful.
+        }
+      }
+      return result
+    },
     inbound: async (body) => {
       await ready
       await settingsLoaded

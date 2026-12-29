@@ -57,6 +57,16 @@ class StubAPI:
         return {"id": "m1"}
 
 
+class StubBridge:
+    async def session_status(self, conv_key):
+        return {
+            "ok": True, "selected": True, "sessionId": "session-12345678", "title": "群聊会话",
+            "workspace": {"id": "w1", "title": "demo", "path": "C:\\demo"},
+            "model": {"provider": "deepseek", "model": "flash"}, "reasoningEffort": "high",
+            "permission": "workspace-write", "running": False, "contextTokens": 12500, "contextWindow": 128000,
+        }
+
+
 def make_bot():
     config = load_config()
     bot = DSHBot(intents=None, config=config) if False else DSHBot.__new__(DSHBot)
@@ -68,6 +78,7 @@ def make_bot():
     bot.pool_idx = {}
     bot._pending_quotes = {}
     bot.rt = _RT()
+    bot.bridge = StubBridge()
     bot._suppress_reply = set()
     bot._seen_ids = {}
     bot._streamed_turns = {}
@@ -120,8 +131,12 @@ async def main():
     await bot.on_group_at_message_create(group_message("/状态"))
     posts = bot.api.posts
     body = posts[0]["content"] if posts and "content" in posts[0] else (posts[0].get("markdown") or {}).get("content", "")
-    ok = bool(posts) and "消息范围" in body and "全量" in body
-    print(("ok   " if ok else "FAIL ") + "/状态 回复群状态")
+    ok = bool(posts) and all(part in body for part in (
+        "【控制目标状态】", "控制目标：群聊会话 (session-1234…)", "工作区：demo (C:\\demo)",
+        "模型：deepseek / flash", "思考强度：high", "权限档位：编辑 (workspace-write)",
+        "运行状态：空闲", "上下文用量：~12.5K / 128K (10%)",
+    ))
+    print(("ok   " if ok else "FAIL ") + "/状态 回复控制目标状态")
     if not ok:
         failures.append("status")
         print("   posts:", posts[:1])

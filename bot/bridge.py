@@ -194,6 +194,10 @@ class BridgeClient:
         """List DSH 0.3 Workspaces and the one currently selected for this chat."""
         return await self._request("POST", "/workspaces", payload={"convKey": conv_key})
 
+    async def session_status(self, conv_key: str) -> Dict[str, Any]:
+        """Live control-target status: workspace, model, effort, permission and context."""
+        return await self._request("POST", "/session-status", payload={"convKey": conv_key})
+
     async def workspace_sessions(self, conv_key: str) -> Dict[str, Any]:
         """List Sessions inside the chat's currently selected workspace."""
         return await self._request("POST", "/workspace-sessions", payload={"convKey": conv_key})
