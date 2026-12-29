@@ -34,6 +34,8 @@ from viseron_qqbotpy import configure_logging, load_env, get_logger, load_panels
 import stickers as sticker_index
 
 from bridge import BridgeClient, BridgeError, download_image
+from media_in import attachment_descriptions as describe_attachments
+from media_in import classify_attachment, download_attachment, prepare_notes
 
 
 def _ensure_std_streams() -> None:
@@ -87,6 +89,8 @@ REASONING_COMMANDS = {"/思考", "/thinking", "/think", "/reasoning", "思考"}
 PERMISSION_COMMANDS = {"/权限", "/permission", "/perm", "/pr", "权限"}
 BACK_COMMANDS = {"/切回", "/返回", "/back", "切回"}
 GROUP_COMMANDS = {"/分组"}
+STOP_COMMANDS = {"/停止", "/stop", "停止"}
+PAGE_COMMANDS = {"/上一页", "/prev", "/下一页", "/next"}
 USAGE_COMMANDS = {"/花费", "/用量", "/token", "/usage", "/cost", "花费", "用量"}
 # /指令 与 /commands 归 DSH 指令列表（下面 handle_extra_command 里那条分支），不再和菜单混用
 MENU_COMMANDS = {"/菜单", "/面板", "/menu", "菜单"}
@@ -99,6 +103,7 @@ OWNER_ONLY_COMMANDS = (
     SHOT_COMMANDS | WINDOW_COMMANDS | USAGE_COMMANDS | SESSION_COMMANDS
     | SWITCH_COMMANDS | WORKSPACE_COMMANDS | BACK_COMMANDS | STATE_COMMANDS | LINK_COMMANDS | POOL_COMMANDS
     | MODEL_COMMANDS | REASONING_COMMANDS | PERMISSION_COMMANDS
+    | STOP_COMMANDS | PAGE_COMMANDS
 )
 # 这些是本机桥接自己的指令，必须直接交给 handle_extra_command，
 # 不能先投给 DSH 的命令运行时（否则带参数的 /会话 2、/切换 2 会被当成未知斜杠命令）。
@@ -109,7 +114,7 @@ BRIDGE_NATIVE_HEADS = {"/pr", "/指令", "/commands"} | {
         SHOT_COMMANDS, WINDOW_COMMANDS, SESSION_COMMANDS, SWITCH_COMMANDS,
         WORKSPACE_COMMANDS, GROUP_COMMANDS, BACK_COMMANDS, USAGE_COMMANDS,
         MENU_COMMANDS, RECALL_COMMANDS, POOL_COMMANDS, MODEL_COMMANDS,
-        REASONING_COMMANDS, PERMISSION_COMMANDS,
+        REASONING_COMMANDS, PERMISSION_COMMANDS, STOP_COMMANDS, PAGE_COMMANDS,
     )
     for item in group
     if item.startswith("/")
@@ -648,6 +653,17 @@ def looks_like_markdown(text: str) -> bool:
     return MD_INLINE.search(text) is not None
 
 
+def format_qq_markdown(text: str) -> str:
+    """Make any outgoing reply safe for QQ's Markdown renderer without dropping content."""
+    raw = str(text or "")
+    # Lone UTF-16 surrogates and non-whitespace C0 controls are invalid in QQ Markdown.
+    raw = re.sub(r"[\ud800-\udbff](?![\udc00-\udfff])", "\ufffd", raw)
+    raw = re.sub(r"(^|[^\ud800-\udbff])([\udc00-\udfff])", "\\1\ufffd", raw)
+    raw = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", raw)
+    # QQ mobile expects a space after ATX heading markers.
+    return re.sub(r"^(#{1,6})([^\s#\n])", r"\1 \2", raw, flags=re.MULTILINE)
+
+
 def chunk_text(text: str, limit: int) -> List[str]:
     """Split long answers on paragraph/line boundaries, then hard-cut."""
     if limit <= 0 or len(text) <= limit:
@@ -1136,6 +1152,7 @@ class DSHBot(Client):
         self.member_index: Dict[str, Dict[str, str]] = {}
         self._member_names: Dict[str, Dict[str, str]] = {}
         self._token: Tuple[str, float] = ("", 0.0)
+        self._pagers: Dict[str, Dict[str, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------- #
     async def on_ready(self) -> None:
@@ -1477,8 +1494,12 @@ class DSHBot(Client):
             f"{item.text.replace(chr(10), ' ')[:28] or '(图片/空)'}"
             for index, item in enumerate(items, 1)
         ]
-        head = f"最近 10 分钟 {len(items)} 条（/撤回 <序号> 撤指定，/撤回 n 撤我最近 n 条）："
-        return "\n".join([head, *rows[-20:]])
+        return self._paged_text(
+            conv_key,
+            "**最近 10 分钟消息池**",
+            rows,
+            "撤回：`/撤回 #序号` 撤指定那条；`/撤回 n` 撤自己最近 n 条。",
+        )
 
     async def _access_token(self) -> str:
         """App access token for raw platform calls (the SDK caches its own copy)."""
@@ -1798,10 +1819,11 @@ class DSHBot(Client):
         for key, value in bindings.get("bound") or []:
             owners[str(value)] = key
         sessions.sort(key=lambda row: int(row.get("totalTokens") or 0), reverse=True)
-        lines = ["**最近会话 token 用量**", "| 会话 | 消息 | 合计 | 约¥ |", "|---|---|---|---|"]
+        header = "**最近会话 token 用量**\n\n| 会话 | 消息 | 合计 | 约¥ |\n|---|---|---|---|"
+        items: List[str] = []
         total_tokens = 0.0
         total_cost = 0.0
-        for row in sessions[:10]:
+        for row in sessions:
             session_id = str(row.get("sessionId") or "")
             title = str(row.get("title") or session_id[:12]).strip() or session_id[:12]
             if len(title) > 14:
@@ -1811,9 +1833,9 @@ class DSHBot(Client):
             cost = self._usage_cost(row)
             total_tokens += tokens
             total_cost += cost
-            lines.append(f"| {mark}{title} | {int(row.get('messages') or 0)} | {tokens:,} | {cost:.2f} |")
-        lines.append(f"◆=本会话 · 共 {len(sessions)} 个会话，前 10 个合计 {int(total_tokens):,} token，约 ¥{total_cost:.2f}。")
-        return "\n".join(lines)
+            items.append(f"| {mark}{title} | {int(row.get('messages') or 0)} | {tokens:,} | {cost:.2f} |")
+        footer = f"◆=本会话 · 共 {len(sessions)} 个会话；合计 {int(total_tokens):,} token，约 ¥{total_cost:.2f}。"
+        return self._paged_text(conv_key, header, items, footer)
 
     async def usage_text(self, conv_key: str, scope: str = "") -> str:
         """Token usage of the DSH Session bound to this conversation."""
@@ -1858,6 +1880,39 @@ class DSHBot(Client):
         )
         return "\n".join(lines)
 
+    def _paged_text(self, conv_key: str, title: str, items: List[str], footer: str = "", *, page_size: int = 10) -> str:
+        """保存最近一份列表并按 10 项分页；编号仍沿用列表里的全局序号。"""
+        rows = items or ["（没有可显示的条目）"]
+        pages = [rows[i:i + page_size] for i in range(0, len(rows), page_size)]
+        if not hasattr(self, "_pagers"):
+            self._pagers = {}
+        self._pagers[conv_key] = {"title": title, "pages": pages, "index": 0, "footer": footer, "total": len(items)}
+        return self._render_page(conv_key)
+
+    def _render_page(self, conv_key: str) -> str:
+        state = getattr(self, "_pagers", {}).get(conv_key)
+        if state is None:
+            return "还没有可翻页的列表。先发一个列表指令，例如 /模型、/会话、/切换、/消息池 或 /用量 全部。"
+        pages = state["pages"]
+        index = state["index"]
+        parts = [f"{state['title']}  （第 {index + 1}/{len(pages)} 页 · 共 {state['total']} 项）", ""]
+        parts.extend(pages[index])
+        if len(pages) > 1:
+            parts.extend(["", "翻页：`/上一页` `/下一页`"])
+        if state["footer"]:
+            parts.extend(["", state["footer"]])
+        return "\n".join(parts).rstrip()
+
+    def _flip_page(self, conv_key: str, delta: int) -> str:
+        state = getattr(self, "_pagers", {}).get(conv_key)
+        if state is None:
+            return "还没有可翻页的列表。先发一个列表指令，例如 /模型、/会话、/切换、/消息池 或 /用量 全部。"
+        target = max(0, min(len(state["pages"]) - 1, state["index"] + delta))
+        if target == state["index"]:
+            return "已经在第一页了。" if delta < 0 else "已经是最后一页了。"
+        state["index"] = target
+        return self._render_page(conv_key)
+
     async def sessions_text(self, conv_key: str) -> str:
         """会话列表按 DSH 工作区分组：只列出当前工作区，避免跨区误切。"""
         try:
@@ -1869,26 +1924,24 @@ class DSHBot(Client):
         workspace = data.get("workspace") or {}
         rows = data.get("sessions") or []
         title = str(workspace.get("title") or "未命名工作区")
-        lines: List[str] = [f"**{title}** 里的会话", f"`{workspace.get('path')}`"]
-        if not rows:
-            lines.append("这个工作区还没有会话，直接发消息就会在这里新建。")
-        for row in rows[:15]:
+        header = f"**{title}** 里的会话\n`{workspace.get('path')}`"
+        items: List[str] = []
+        for row in rows:
             session_id = str(row.get("id") or "")
             name = str(row.get("title") or "").strip() or "未命名会话"
             mark = "　← 当前" if row.get("current") else ""
-            lines.append(f"{row.get('index')}. {name}{mark}")
             stamp = int(row.get("updatedAt") or 0)
             when = time.strftime("%m-%d %H:%M", time.localtime(stamp / 1000)) if stamp > 0 else ""
             state = "处理中" if row.get("running") else ""
             detail = " · ".join(item for item in (f"`{session_id}`", when, state) if item)
+            item = f"{row.get('index')}. {name}{mark}"
             if detail:
-                lines.append(f"   {detail}")
-        if len(rows) > 15:
-            lines.append(f"… 还有 {len(rows) - 15} 个；可用 /切会话 <完整 session id> 直达。")
-        lines.append("")
-        lines.append("`/会话 <序号|标题>` 切到已有会话（不继承上下文）；`/切回` 回上一个。")
-        lines.append("换工作区：`/切换`。")
-        return "\n".join(lines)
+                item += f"\n   {detail}"
+            items.append(item)
+        if not items:
+            items = ["这个工作区还没有会话，直接发消息就会在这里新建。"]
+            return self._paged_text(conv_key, header, items, "换工作区：`/切换`。")
+        return self._paged_text(conv_key, header, items, "`/会话 <序号|标题>` 切到已有会话（不继承上下文）；`/切回` 回上一个。\n换工作区：`/切换`。")
 
     async def workspaces_text(self, conv_key: str) -> str:
         """DSH 0.3 的工作区清单；工作区由 DSH 本体管理，这里不猜测目录。"""
@@ -1900,21 +1953,15 @@ class DSHBot(Client):
             return f"取工作区列表失败：{data.get('error') or '未知错误'}"
         rows = data.get("workspaces") or []
         current = data.get("current") or {}
-        lines: List[str] = ["**DSH 工作区**"]
         if not rows:
-            lines.append("DSH 里还没有工作区。先在 DSH 界面添加一个工作区，再发 /切换。")
-            return "\n".join(lines)
+            return "**DSH 工作区**\n\nDSH 里还没有工作区。先在 DSH 界面添加一个工作区，再发 /切换。"
+        items: List[str] = []
         for row in rows:
             mark = "　← 当前" if row.get("current") else ""
-            lines.append(f"{row.get('index')}. **{row.get('title') or '未命名工作区'}**{mark}")
-            lines.append(f"   `{row.get('path')}` · {int(row.get('sessionCount') or 0)} 个会话")
+            items.append(f"{row.get('index')}. **{row.get('title') or '未命名工作区'}**{mark}\n   `{row.get('path')}` · {int(row.get('sessionCount') or 0)} 个会话")
         if not current:
-            lines.append("")
-            lines.append("当前 QQ 会话还没挂到任何工作区（未分组）。")
-        lines.append("")
-        lines.append("`/切换 <序号|标题|路径>` 选中工作区（不会马上建会话）。")
-        lines.append("选好后发 `/会话` 接旧会话，或直接发消息在该工作区新建。")
-        return "\n".join(lines)
+            items.append("注：当前 QQ 会话还没挂到任何工作区（未分组）。")
+        return self._paged_text(conv_key, "**DSH 工作区**", items, "`/切换 <序号|标题|路径>` 选中工作区（不会马上建会话）。\n选好后发 `/会话` 接旧会话，或在当前页直接发消息在该工作区新建。")
 
     async def model_text(self, conv_key: str, query: str = "") -> str:
         """模型目录、当前会话模型与切换回执都来自宿主实时状态。"""
@@ -1952,42 +1999,34 @@ class DSHBot(Client):
                 f"当前：{current_ref} · 思考 {current_effort}\n"
                 f"自动来源：{source}（之后套用设置页路由）。"
             )
-        lines = ["**当前模型**"]
+        header_lines = ["**当前模型**"]
         if current:
-            lines.append(f"{current_ref} · 思考 {current_effort}")
-            lines.append("来源：本会话手动选择" if data.get("override") else "来源：DSH 当前会话状态")
+            header_lines.append(f"{current_ref} · 思考 {current_effort}")
+            header_lines.append("来源：本会话手动选择" if data.get("override") else "来源：DSH 当前会话状态")
         else:
-            lines.append("还没读到会话模型（未绑定或会话未加载）。")
+            header_lines.append("还没读到会话模型（未绑定或会话未加载）。")
             if data.get("currentError"):
-                lines.append(f"原因：{data.get('currentError')}")
+                header_lines.append(f"原因：{data.get('currentError')}")
         auto = data.get("auto") or {}
         if auto and not data.get("override"):
-            lines.append(f"通道路由：`{auto.get('provider')}/{auto.get('model')}` · 思考 {auto.get('reasoningEffort') or '默认'}")
+            header_lines.append(f"通道路由：`{auto.get('provider')}/{auto.get('model')}` · 思考 {auto.get('reasoningEffort') or '默认'}")
         groups = data.get("groups") or []
-        shown = 0
-        total = sum(len(group.get("models") or []) for group in groups)
         if groups:
-            lines.append("")
-            lines.append("**可用模型（来自 DSH 实时目录）**")
+            header_lines.extend(["", "**可用模型（来自 DSH 实时目录）**"])
+        items: List[str] = []
         for group in groups:
-            lines.append(f"【{group.get('name') or group.get('id')}】`{group.get('id')}`")
+            group_id = str(group.get("id") or "")
+            group_name = str(group.get("name") or group_id)
             for model in group.get("models") or []:
-                if shown >= 60:
-                    break
                 mark = ""
                 if current and group.get("id") == current.get("provider") and model.get("id") == current.get("model"):
                     mark = "　← 当前"
                 label = str(model.get("name") or model.get("id"))
                 model_id = str(model.get("id") or "")
                 suffix = f" `{model_id}`" if model_id and model_id != label else ""
-                lines.append(f"{model.get('index')}. {label}{suffix}{mark}")
-                shown += 1
-        if total > shown:
-            lines.append(f"… 还有 {total - shown} 个；可用 /模型 <列表外完整 id>。")
-        if groups:
-            lines.append("")
-            lines.append("切换：`/模型 <编号|名称|provider/model>`；`/模型 默认` 选目录默认；`/模型 自动` 恢复通道路由。")
-        return "\n".join(lines)
+                items.append(f"{model.get('index')}. 【{group_name}】{label}{suffix}　`{group_id}/{model_id}`{mark}")
+        footer = "切换：`/模型 <编号|名称|provider/model>`；`/模型 默认` 选目录默认；`/模型 自动` 恢复通道路由。" if groups else ""
+        return self._paged_text(conv_key, "\n".join(header_lines), items, footer)
 
     async def reasoning_text(self, conv_key: str, query: str = "") -> str:
         """列出/切换当前模型真实支持的思考档位，永远不猜模型能力。"""
@@ -2022,11 +2061,11 @@ class DSHBot(Client):
                 f"已切换思考档位：**{active}**" + (f"（`{effort_id}`）" if effort_id else "（模型默认，未指定）") + "\n"
                 f"模型：{model_ref}\n只影响当前会话，从下一条消息起生效。"
             )
-        lines = ["**当前思考档位**", f"{effort_label(effort_id)}" + (f"（`{effort_id}`）" if effort_id else "（未显式指定）")]
+        header_lines = ["**当前思考档位**", f"{effort_label(effort_id)}" + (f"（`{effort_id}`）" if effort_id else "（未显式指定）")]
         if model_ref:
-            lines.append(f"模型：{model_ref}")
-        lines.append("")
-        lines.append("**该模型支持的档位**")
+            header_lines.append(f"模型：{model_ref}")
+        header_lines.extend(["", "**该模型支持的档位**"])
+        items: List[str] = []
         for index, item in enumerate(efforts, 1):
             marks: List[str] = []
             if str(item.get("id")) == effort_id:
@@ -2034,10 +2073,8 @@ class DSHBot(Client):
             if str(item.get("id")) == default_id:
                 marks.append("默认")
             suffix = ("　← " + " · ".join(marks)) if marks else ""
-            lines.append(f"{index}. **{item.get('name') or item.get('id')}** `{item.get('id')}`{suffix}")
-        lines.append("")
-        lines.append("切换：`/思考 <编号|名称|id>`；`/思考 默认` 回模型默认档位。档位是否生效由 DSH 决定。")
-        return "\n".join(lines)
+            items.append(f"{index}. **{item.get('name') or item.get('id')}** `{item.get('id')}`{suffix}")
+        return self._paged_text(conv_key, "\n".join(header_lines), items, "切换：`/思考 <编号|名称|id>`；`/思考 默认` 回模型默认档位。档位是否生效由 DSH 决定。")
 
     async def permission_text(self, conv_key: str, query: str = "") -> str:
         """权限读取/切换统一走官方 permissionPresets；列表和回执用中文。"""
@@ -2058,7 +2095,8 @@ class DSHBot(Client):
         if query.strip():
             return f"已切换权限：**{label(current)}**（`{current}`）\n只影响当前会话；按 DSH 的权限提示与授权规则执行。"
         default = str(data.get("defaultPreset") or "")
-        lines = ["**当前权限**", f"**{label(current)}**（`{current}`）" if current else "未知（会话未加载）", "", "**可选档位（DSH 实时）**"]
+        header_lines = ["**当前权限**", f"**{label(current)}**（`{current}`）" if current else "未知（会话未加载）", "", "**可选档位（DSH 实时）**"]
+        items: List[str] = []
         for index, name in enumerate(names, 1):
             marks: List[str] = []
             if name == current:
@@ -2066,16 +2104,32 @@ class DSHBot(Client):
             if name == default:
                 marks.append("默认")
             suffix = ("　← " + " · ".join(marks)) if marks else ""
-            lines.append(f"{index}. **{label(name)}** `{name}`{suffix}")
-        lines.append("")
-        lines.append("切换：`/权限 <编号|名称>`（也认 `/pr`）。只影响当前会话，不会绕过 DSH 的授权确认。")
-        return "\n".join(lines)
+            items.append(f"{index}. **{label(name)}** `{name}`{suffix}")
+        return self._paged_text(conv_key, "\n".join(header_lines), items, "切换：`/权限 <编号|名称>`（也认 `/pr`）。只影响当前会话，不会绕过 DSH 的授权确认。")
 
     async def handle_extra_command(self, conv_key: str, text: str, lowered: str, *, is_owner: bool = False) -> bool:
         """Shared /状态 /链接 /窗口 /撤回 handling; True when the message was a command."""
         head = lowered.split(" ", 1)[0]
         if not is_owner and (lowered in OWNER_ONLY_COMMANDS or head in OWNER_ONLY_COMMANDS):
             await self.send_text(conv_key, "这条指令只有主人能用。")
+            return True
+        if lowered in PAGE_COMMANDS:
+            delta = -1 if lowered in {"/上一页", "/prev"} else 1
+            await self.send_text(conv_key, self._flip_page(conv_key, delta))
+            return True
+        if lowered in STOP_COMMANDS:
+            try:
+                result = await self.bridge.stop(conv_key)
+            except BridgeError as error:
+                await self.send_text(conv_key, f"停止失败：{error}")
+                return True
+            if not result.get("ok"):
+                await self.send_text(conv_key, f"停止失败：{result.get('error') or '未知错误'}")
+                return True
+            if result.get("wasRunning"):
+                await self.send_text(conv_key, "已请求停止当前回复。已经排队的下一条仍会保留；需要一起清掉就发 /新会话。")
+            else:
+                await self.send_text(conv_key, "已请求停止；当前没有正在生成的回复。")
             return True
         if lowered in STATE_COMMANDS:
             await self.send_text(conv_key, await self.status_text(conv_key))
@@ -2340,7 +2394,11 @@ class DSHBot(Client):
         """Download up to four QQ image attachments; returns (images, skipped)."""
         images: List[Dict[str, str]] = []
         skipped = 0
-        for attachment in list(attachments or [])[:4]:
+        image_attachments = [
+            attachment for attachment in list(attachments or [])
+            if classify_attachment(attachment) == "image"
+        ][:4]
+        for attachment in image_attachments:
             url = attachment.get("url")
             if not url:
                 skipped += 1
@@ -2356,6 +2414,42 @@ class DSHBot(Client):
                 continue
             images.append(image)
         return images, skipped
+
+    async def _collect_media_notes(
+        self, attachments: Optional[List[Dict[str, Any]]]
+    ) -> str:
+        """Save incoming voice/video/files locally and return prompt context with their absolute paths."""
+        plans = prepare_notes(list(attachments or []))
+        if not plans:
+            return ""
+        limit = int(max(1.0, self.rt_float("media_max_mb", 50.0)) * 1024 * 1024)
+        notes: List[Dict[str, Any]] = []
+        # Keep the built-in raw-dict traversal so SDK/model versions with extra fields still work.
+        raw_by_index: List[Dict[str, Any]] = []
+        for attachment in list(attachments or []):
+            if classify_attachment(attachment) != "image":
+                raw_by_index.append(attachment)
+        for index, (kind, url, filename, declared) in enumerate(plans):
+            raw = raw_by_index[index] if index < len(raw_by_index) else {}
+            try:
+                note = await download_attachment(
+                    url,
+                    kind=kind,
+                    filename=filename,
+                    declared_type=declared,
+                    max_bytes=limit,
+                    dest_dir=str(SHOT_DIR / "incoming"),
+                )
+                asr = str(raw.get("asr_refer_text") or raw.get("asr_text") or "").strip()
+                if asr:
+                    note["asr_text"] = asr
+                notes.append(note)
+                self._bump("media_in")
+                log.info("inbound %s saved: %s (%d bytes)", kind, note["path"], note["size"])
+            except Exception as error:  # noqa: BLE001 - one failed attachment must not drop the message
+                log.warning("inbound %s failed: %s", kind, error)
+                notes.append({"kind": kind, "name": filename, "error": str(error)})
+        return describe_attachments(notes)
 
     # -- sending ------------------------------------------------------------ #
     async def send_text(self, conv_key: str, text: str, *, keyboard: Optional[Dict[str, Any]] = None, suggest: Optional[List[Dict[str, str]]] = None) -> None:
@@ -2546,13 +2640,16 @@ class DSHBot(Client):
     async def _send_chunk(self, target: Target, chunk: str, *, keyboard: Optional[Dict[str, Any]], suggest: Optional[List[Dict[str, str]]] = None) -> None:
         # QQ renders 按钮 only under a Markdown message (msg_type=2) for group/
         # C2C chats, so a keyboard forces the markdown path.
-        chunk = self._readable_at(chunk, target)
-        md_auto = self.rt_bool("md_auto", self.config.md_auto)
+        chunk = format_qq_markdown(self._readable_at(chunk, target))
         # Suggest prompts only ride on plain text / markdown, never keyboard messages.
         suggest_prompt = normalize_suggestions(suggest) if target.kind == "c2c" and keyboard is None else []
         # @ 标签只有 markdown 消息支持（QQ 文档：文本交互 → 使用 @ 能力）
         wants_at = "<qqbot-at-" in chunk
-        use_markdown = keyboard is not None or wants_at or (md_auto and looks_like_markdown(chunk))
+        # Every outgoing chunk uses QQ Markdown (msg_type=2), not only replies that
+        # happen to contain md syntax: headings, lists, bold and tables render
+        # consistently for both chat types. Plain fallback remains only for a
+        # platform rejection of the Markdown request itself.
+        use_markdown = True
         msg_id = target.passive_slot()
         try:
             await self._post(target, chunk, keyboard=keyboard, msg_id=msg_id, markdown=use_markdown,
@@ -3367,7 +3464,7 @@ class DSHBot(Client):
         "streams", "stream_fallbacks", "files_image", "files_doc", "files_sent",
         "approvals", "approvals_allow", "approvals_deny",
         "questions", "questions_answered", "question_timeouts",
-        "mutes", "unmutes", "kicks", "errors",
+        "mutes", "unmutes", "kicks", "errors", "media_in",
     )
 
     def _bump(self, name: str, n: int = 1) -> None:
@@ -4026,7 +4123,7 @@ class DSHBot(Client):
         is rejected by the platform.
         """
         full_text = str(state.get("text") or "")
-        body = clean_marks(full_text).strip()
+        body = format_qq_markdown(clean_marks(full_text).strip())
         if not body:
             return True
         suggestions = normalize_suggestions(state.get("suggest")) if done else []
@@ -5105,6 +5202,9 @@ class DSHBot(Client):
             return
 
         images, skipped = await self._collect_images(message.attachments)
+        media_context = await self._collect_media_notes(message.attachments)
+        if media_context:
+            text = (text + "\n\n" + media_context).strip()
         if skipped and not images:
             text = (text + "\n（对方发来图片，但我这边解不开：只支持 png/jpg/webp/gif，可能是 HEIF 或下载失败）").strip()
         if not text and not images:
@@ -5326,6 +5426,9 @@ class DSHBot(Client):
             return
 
         images, skipped = await self._collect_images(message.attachments)
+        media_context = await self._collect_media_notes(message.attachments)
+        if media_context:
+            text = (text + "\n\n" + media_context).strip()
         if skipped and not images:
             text = (text + "\n（对方发来图片，但我这边解不开：只支持 png/jpg/webp/gif，可能是 HEIF 或下载失败）").strip()
         if not text and not images:

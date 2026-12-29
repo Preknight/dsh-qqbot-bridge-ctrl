@@ -87,8 +87,8 @@ async def main():
           and "**当前模型**" in reply and "deepseek-account/deepseek-flash" in reply
           and "思考 high" in reply and "来源：DSH 当前会话状态" in reply
           and "通道路由" in reply and "deepseek-pro" in reply
-          and "1. DeepSeek Flash" in reply and "2. DeepSeek Pro" in reply
-          and "3. Plain Model" in reply and "← 当前" in reply and "/模型 自动" in reply)
+          and "1. 【DeepSeek】DeepSeek Flash" in reply and "2. 【DeepSeek】DeepSeek Pro" in reply
+          and "3. 【Other】Plain Model" in reply and "← 当前" in reply and "/模型 自动" in reply)
 
     bot = make_bot()
     bot.bridge.model_result = {

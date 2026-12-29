@@ -44,6 +44,13 @@ DeepSeek Harness Host 插件：把 QQ 会话映射成 DSH Session。
 
 `POST /switch-workspace` 只把目标写进每对话的 `scopes`（`id/title/path`），**不在这里创建空会话**：返回 `pending: true` 和空的 `sessionId`；只有下一条真实入站消息才按需 `sessionController.create({ cwd })` 并 `workspace.attachSession(sessionId)`。若当前绑定已经属于目标工作区则复用并返回 `already: true`。`/切回` 在尚未发消息时只撤销待生效的选择，不创建也不丢弃会话。状态文件 `scopes` 缺省时兼容旧状态，`/reset` 会保留已选工作区。
 
+## 0.10.0 消息桥接增强
+
+- **停止**：`POST /stop`（`{convKey}`）解析该对话当前会话，经 `sessionController.cancel` 中断正在生成的回合，保留队列；`GET /session-status` 只读返回模型、思考强度和权限快照供 `/状态` 展示。
+- **原生跟进**：入站消息在会话 Agent 运行中时使用 `sessionController.prompt` 的 `steer` 模式，空闲时使用 `queue`；宿主拒绝 `steer` 时回落到队列并记日志。
+- **Markdown 与媒体**：bot 发出的所有文本统一走 QQ Markdown（`msg_type=2`），平台拒绝时保留纯文本降级；语音、视频、文件经 `bot/media_in.py` 安全下载到 `shots/incoming`，将路径与转写注入上下文。
+- **分页**：bot 侧工作区、会话、模型、思考档位、权限、消息池和全部会话用量统一每页 10 项，用 `/上一页`、`/下一页`（`/prev`、`/next`）翻页。
+
 ## 配置（profile 条目 `qq-bridge` 的 config）
 
 | 键 | 默认 | 说明 |
@@ -85,6 +92,8 @@ DSH 启动时插件还会自动检查一键安装副本：版本低于当前插�
 | `GET /pull?since=<seq>&wait=<ms>` | — | `{ok, cursor, events: [{type: reply\|approval\|notice, ...}]}` |
 | `POST /approval` | `{approvalId, decision: allow\|reject\|cancel}` | `{ok, approvalId, decision}` |
 | `POST /reset` | `{convKey}` | `{ok, convKey}`（下次消息开新 Session） |
+| `POST /stop` | `{convKey}` | `{ok, sessionId, stopped, wasRunning, keptQueued}`（仅主人由 bot 侧校验；会话未加载或宿主不支持 `cancel` 时返回 `ok:false`） |
+| `GET /session-status?convKey=...` | — | `{ok, sessionId, title, cwd, model, reasoningEffort, permission, running}` 只读快照 |
 
 `convKey` 约定：`group:<group_openid>` / `c2c:<user_openid>`。
 

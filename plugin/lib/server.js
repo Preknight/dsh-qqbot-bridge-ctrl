@@ -8,7 +8,7 @@ import { createServer } from 'node:http'
 const MAX_BODY_BYTES = 1 << 20
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const ROUTES = new Set([
-  'health', 'status', 'pull', 'inbound', 'approval', 'reset', 'switch', 'sessions',
+  'health', 'status', 'pull', 'inbound', 'approval', 'reset', 'stop', 'switch', 'sessions',
   'workspaces', 'workspace-sessions', 'switch-workspace', 'session-status',
   'judge', 'permission', 'model', 'reasoning', 'rebind', 'commands', 'settings', 'command', 'answer', 'install',
 ])

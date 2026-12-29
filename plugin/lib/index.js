@@ -1704,20 +1704,39 @@ export function apply(ctx, rawConfig) {
         content.push({ type: 'image', mediaType: image.mediaType, data: image.data })
       }
 
+      // DSH 原生语义：Agent 正忙时用 steer 注入当前 turn；空闲走 queue（宿主
+      // 对应 agent.followup）。状态在真正提交前才读取，避免把上一条刚结束的
+      // turn 误判为忙。steer 与状态竞争失败时退回 queue，不丢用户消息。
+      let preferredMode = 'queue'
+      try {
+        const resolved = await sessionController.resolveAgent(sessionId)
+        const activeAgent = resolved !== null && typeof resolved === 'object' ? resolved.agent : undefined
+        if (activeAgent !== undefined && activeAgent !== null && activeAgent.status !== 'idle') preferredMode = 'steer'
+      } catch (error) {
+        log(`resolveAgent before prompt failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 120000)
-      const sendPrompt = (targetId) => sessionController.prompt({
+      const sendPrompt = (targetId, mode = 'queue') => sessionController.prompt({
         requestId: randomUUID(),
         sessionId: targetId,
-        mode: 'queue',
+        mode,
         content,
         clientTimeZone: 'Asia/Shanghai',
       }, controller.signal)
       try {
         try {
-          await sendPrompt(sessionId)
+          await sendPrompt(sessionId, preferredMode)
+          log(`prompt accepted for ${sessionId} mode=${preferredMode}`)
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
+          if (preferredMode === 'steer' && !/unknown (agent|session)|no such session|not found|不存在/i.test(message)) {
+            log(`steer rejected for ${sessionId} (${message}); retrying as queue`)
+            await sendPrompt(sessionId, 'queue')
+            if (wantsPersona) personaSent.add(sessionId)
+            rememberInbound()
+            return { ok: true, sessionId, accepted: true }
+          }
           // 兜底：会话在投递这一刻消失（存储里查得到但宿主已不认）→ 换一个新会话重投一次。
           if (!/unknown (agent|session)|no such session|not found|不存在/i.test(message)) throw error
           log(`prompt failed for ${sessionId} (${message}); recreating a session for ${convKey}`)
@@ -1730,7 +1749,7 @@ export function apply(ctx, rawConfig) {
           log(`session recreated after a stale binding: ${convKey} → ${sessionId}`)
           const attached = await attachWorkspace(sessionId, targetDir)
           if (!attached.ok) log(`auto-group attach failed (${convKey}): ${attached.reason}`)
-          await sendPrompt(sessionId)
+          await sendPrompt(sessionId, 'queue')
         }
       } finally {
         clearTimeout(timer)
@@ -1739,6 +1758,29 @@ export function apply(ctx, rawConfig) {
       if (wantsPersona) personaSent.add(sessionId)
       rememberInbound()
       return { ok: true, sessionId, accepted: true }
+    },
+    stop: async (body) => {
+      await ready
+      const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
+      if (convKey === '') return { ok: false, error: 'convKey required' }
+      const sessionId = store.sessionOf(convKey)
+      if (sessionId === undefined) return { ok: false, error: '当前会话还没有绑定 DSH 会话' }
+      const sessionController = host.sessionController
+      if (sessionController === undefined || typeof sessionController.cancel !== 'function') {
+        return { ok: false, error: '当前 DSH 宿主不支持 cancel' }
+      }
+      const agents = serviceOf('agents')
+      const liveAgent = agents !== undefined && typeof agents.get === 'function' ? agents.get(sessionId) : undefined
+      if (liveAgent === undefined) return { ok: false, error: '当前会话未加载，没有正在生成的回复' }
+      const wasRunning = liveAgent.status !== 'idle'
+      try {
+        // 原生 cancel({kind:'user'}) 只取消活跃 turn，默认保留已排队的下一条。
+        await sessionController.cancel({ sessionId })
+        log(`stop requested for ${convKey} (${sessionId}) wasRunning=${wasRunning}`)
+        return { ok: true, sessionId, stopped: true, wasRunning, keptQueued: true }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
     },
     rebind: async (body) => {
       await ready
