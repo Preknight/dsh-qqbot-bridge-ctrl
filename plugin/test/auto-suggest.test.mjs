@@ -60,10 +60,10 @@ const suggestTool = tools.get('qq_suggest')
 check(suggestTool !== undefined, 'qq_suggest tool registered')
 const promptText = (index) => calls.prompt[index]?.content?.[0]?.text ?? ''
 
-// 1) switch off: no prompt hint, tool refuses, events carry no suggest
+// 1) switch off: plain text stays verbatim, tool refuses, events carry no suggest
 let r = await inbound({ convKey: 'c2c:U0', text: '你好', senderName: '主人', isOwner: true })
 check(r.ok === true && r.sessionId === 'session-1', 'c2c inbound creates session', JSON.stringify(r))
-check(!promptText(0).includes('qq_suggest'), '开关关闭时提示词不提 qq_suggest')
+check(promptText(0) === '你好', '开关关闭时私聊消息原文直达')
 let toolResult = await suggestTool.execute({ suggestions: ['继续'] }, { agent: { session: { id: 'session-1' } } })
 check(toolResult.ok === false, '开关关闭时 qq_suggest 拒绝写入', JSON.stringify(toolResult))
 fire('session-1', { type: 'turn/start', data: {} })
@@ -82,10 +82,11 @@ check(r.ok === true && r.settings?.c2cAutoSuggest === true, '读回 c2cAutoSugge
 const saved = JSON.parse(await readFile(join(dataDir, 'qq-bridge', 'settings.json'), 'utf8'))
 check(saved.c2cAutoSuggest === true, 'c2cAutoSuggest 持久化到 settings.json')
 
-// 3) switch on: prompt hint + validated tool + suggest on stream/reply
+// 3) switch on: original text is not wrapped; tool description carries the usage hint
 r = await inbound({ convKey: 'c2c:U1', text: '再问一个', senderName: '主人', isOwner: true })
 check(r.ok === true && r.sessionId === 'session-2', 'c2c inbound creates second session')
-check(promptText(1).includes('qq_suggest') && promptText(1).includes('私聊自动建议'), '开关打开后提示词告知 Agent 调用 qq_suggest')
+check(promptText(1) === '再问一个', '开关打开后私聊消息仍原文直达，不注入固定提示词')
+check(String(suggestTool.description || '').includes('正文里不要提这些建议') && String(suggestTool.description || '').includes('此工具只服务私聊'), '工具说明包含不泄露建议与仅私聊的提示')
 fire('session-2', { type: 'turn/start', data: {} })
 toolResult = await suggestTool.execute({ suggestions: [' 继续 ', '继续', '', '字'.repeat(25), '第三条', '第四条'] }, { agent: { session: { id: 'session-2' } } })
 check(toolResult.ok === true && toolResult.count === 3 && toolResult.suggestions?.[0]?.text === '继续' && toolResult.suggestions?.[1]?.text === '字'.repeat(20) && toolResult.suggestions?.[2]?.text === '第三条', 'qq_suggest 校验并截断 20 字/最多 3 条', JSON.stringify(toolResult))
@@ -106,11 +107,11 @@ check(reply?.text === '回答开启\n\n第二段', 'reply 正文不含建议文�
 check(streamEvents.filter(e => e.final === false).every(e => e.text.trim() !== '' && !('suggest' in e)), '非 final 流式事件只带正文、不带建议')
 check(streamEvents.every(e => e.append === true), '有建议的流式事件全部标记 append 模式')
 
-// 4) switch off again: prompt hint disappears and tool refuses
+// 4) switch off again: plain text remains verbatim and tool refuses
 r = await post('/settings', { action: 'write', patch: { c2cAutoSuggest: false } }, settingsHeaders).then(x => x.json())
 check(r.ok === true && r.settings?.c2cAutoSuggest === false, '写回 c2cAutoSuggest=false')
 r = await inbound({ convKey: 'c2c:U2', text: '关闭后再问', senderName: '主人' })
-check(!promptText(2).includes('qq_suggest'), '关闭后提示词不再提 qq_suggest')
+check(promptText(2) === '关闭后再问', '关闭后私聊消息仍原文直达')
 toolResult = await suggestTool.execute({ suggestions: ['继续'] }, { agent: { session: { id: 'session-3' } } })
 check(toolResult.ok === false, '关闭后 qq_suggest 拒绝写入')
 

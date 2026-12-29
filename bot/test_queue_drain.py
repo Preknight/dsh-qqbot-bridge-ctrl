@@ -96,15 +96,15 @@ async def main():
     gconv = "group:GROUPOPENID"
     bot._register(gconv, "group", "GROUPOPENID", None)
     await bot._submit(gconv, "在吗", "群友A", False)
-    ok4 = bot.bridge.calls[-1].get("persona") == "群聊人设喵"
-    print(("ok   " if ok4 else "FAIL ") + f"群聊带群聊人设 (persona={bot.bridge.calls[-1].get('persona')!r})")
+    ok4 = "persona" not in bot.bridge.calls[-1] and "群聊人设喵" not in str(bot.bridge.calls[-1])
+    print(("ok   " if ok4 else "FAIL ") + "群聊不读取旧人设配置")
     failures += 0 if ok4 else 1
 
     cconv = "c2c:OTHEROPENID"
     bot._register(cconv, "c2c", "OTHEROPENID", None)
     await bot._submit(cconv, "在吗", "主人", True)
-    ok5 = bot.bridge.calls[-1].get("persona") == "私聊人设喵"
-    print(("ok   " if ok5 else "FAIL ") + f"私聊带私聊人设 (persona={bot.bridge.calls[-1].get('persona')!r})")
+    ok5 = "persona" not in bot.bridge.calls[-1] and "私聊人设喵" not in str(bot.bridge.calls[-1]) and bot.bridge.calls[-1].get("text") == "在吗"
+    print(("ok   " if ok5 else "FAIL ") + f"私聊不读取旧人设且原文直达 (text={bot.bridge.calls[-1].get('text')!r})")
     failures += 0 if ok5 else 1
 
     print("ALL PASS" if failures == 0 else f"{failures} FAILED")

@@ -1,6 +1,6 @@
 /**
  * 设置页的防复发守卫（静态检查 client.js 源码）。
- * 背景：同一个坑踩过三次——把「启用人设」「自动配表情」这类带输入框的开关塞进
+ * 背景：同一个坑踩过三次——把带输入框的开关塞进
  * SWITCHES，导致开关和它的输入框被别的开关拆开；以及表情分区被排到保存按钮之后。
  * 这些断言让 CI 直接红，而不是靠记得。规则说明见 plugin/docs/settings-ui-rules.md
  */
@@ -21,7 +21,8 @@ function check(condition, label) {
 const switches = (source.match(/const SWITCHES = \[([\s\S]*?)\]/) || [])[1] || ''
 check(!switches.includes('persona_enabled'), 'SWITCHES 不含 persona_enabled（否则开关会离开人设输入框）')
 check(!switches.includes('sticker_auto'), 'SWITCHES 不含 sticker_auto（表情开关必须在表情包里）')
-check(source.includes('key: "persona-enabled"'), '人设分区自带启用人设开关')
+check(!source.includes('persona_enabled') && !source.includes('persona-enabled') && !source.includes('persona_group') && !source.includes('persona_c2c'), '设置页已移除旧人设开关、分区与输入框')
+check(!hostSource.includes('body?.persona') && !hostSource.includes('personaSent'), '宿主不再读取 persona 或维护人设注入状态')
 
 const fallback = (source.match(/const FALLBACK = \{([\s\S]*?)\n      \}/) || [])[1] || ''
 for (const key of ['sticker_auto', 'sticker_probability', 'sticker_min_gap', 'sticker_recent', 'sticker_blacklist']) {

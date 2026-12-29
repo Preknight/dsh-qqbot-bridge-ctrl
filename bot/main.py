@@ -3323,19 +3323,13 @@ class DSHBot(Client):
             if entries and not rendered_history:
                 rendered_history = _entries_text(entries).split(chr(10))
         text = _render_image_text(text)
-        # 表情由机器人按语义自动配（0.4.0 起），模型不用再记住几十个文件名；
-        # 只想指定某一张时才写 [[sticker: 名字]]。
+        # 表情由机器人按语义自动配；群聊的引导暂留到后续统一设计，单聊保持原文直达。
         stickers = self.sticker_names()
-        if stickers and text.strip():
+        if conv_key.startswith("group:") and stickers and text.strip():
             text = text + "\n（表情会由机器人按语境自己补一张；确实要指定就单独一行写 [[sticker: 名字]]）"
         if chat and text.strip():
             # 长度与"别复述过程"由插件侧的群聊指令负责，这里只补一条不重复的话
             text = "【闲聊模式】不要调用工具。" + chr(10) + text
-        # 人设只在新会话的第一条消息里带一次，由插件按会话判断
-        persona = ""
-        if self.rt_bool("persona_enabled", False):
-            slot = "persona_group" if conv_key.startswith("group:") else "persona_c2c"
-            persona = self.rt_str(slot, "").strip()
         self._chat_turns[conv_key] = bool(chat)
         if not hasattr(self, "_user_texts"):
             self._user_texts = {}
@@ -3355,7 +3349,6 @@ class DSHBot(Client):
                 quote=quote,
                 auto_group=self.rt_bool("auto_group", True),
                 auto_group_root=self.rt_str("auto_group_root", ""),
-                persona=persona,
                 **extra,
             )
         except BridgeError as error:

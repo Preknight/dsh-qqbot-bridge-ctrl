@@ -116,7 +116,7 @@
 
 - **DSH 左侧导航栏「QQ 机器人」** —— 开关、数字、凭据、启停按钮、实时日志（最近 200 行）；
 - DSH 内：设置 → 「QQ 机器人」——同一批开关（官方样式、官方 token），与网页设置**并存**，改哪个都生效
-- **私聊自动建议**：设置页「私聊」分区开关 `c2cAutoSuggest`（默认关），存插件数据目录 `settings.json`；打开后提示词会要求 Agent 在最终回答前调用 `qq_suggest` 工具（1~3 条、每条 ≤20 字），bot 通过 SDK `suggest_prompt` 把建议挂到该条私聊回复下：无建议回合保持原版 `replace` / `state=10` 流式；有建议回合全程 `input_mode=append`（正文 `state=1 append`、逐帧递增 `msg_seq`，最后一帧正文后等 0.5 秒，再发空正文 `state=20 append` + `suggest_prompt`；`state=10` 仅在 `state=20` 失败时回退）。
+- **私聊自动建议**：设置页「私聊」分区开关 `c2cAutoSuggest`（默认关），存插件数据目录 `settings.json`；打开后私聊消息保持原文，不注入提示词，Agent 从 `qq_suggest` 的工具说明得知可提供 1~3 条、每条 ≤20 字建议（工具说明同时要求正文不要提这些建议，且只服务私聊），bot 通过 SDK `suggest_prompt` 把建议挂到该条私聊回复下：无建议回合保持原版 `replace` / `state=10` 流式；有建议回合全程 `input_mode=append`（正文 `state=1 append`、逐帧递增 `msg_seq`，最后一帧正文后等 0.5 秒，再发空正文 `state=20 append` + `suggest_prompt`；`state=10` 仅在 `state=20` 失败时回退）。
 - **模型路由**：「模型路由」分区给群聊 / 私聊分别选 provider → model → 推理强度。下拉项来自宿主 `modelController.catalog()`，目录不可用时退回手填。值存在插件数据目录的 `settings.json` 的 `modelGroup` / `modelC2c`，不在 `bot/config.json`；留空 = 跟随 profile 的 `modelProvider/model/reasoningEffort`。改完该通道已绑定的会话在**下一条消息**重新 `selectModel`，另一通道不受影响；要彻底不钉模型就把 profile 那三项也留空。。
 ## 群聊 @ 人的实现与限制（对齐官方 text-chain 文档）
 

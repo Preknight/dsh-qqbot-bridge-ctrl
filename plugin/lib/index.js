@@ -332,10 +332,6 @@ export function apply(ctx, rawConfig) {
   const approvals = new Map()
   /** Sessions this process applied a model selection to: sessionId → pinned selection signature. */
   const selected = new Map()
-  // 每个 Session 只塞一次人设：新会话、以及 /新会话|/分组 这类由 rebind 建出来的会话
-  // 都算「没收到过」，否则 rebind 建完再发消息时 freshSession 已是 false，人设永远不生效。
-  const personaSent = new Set()
-
   // 拉起机器人 supervisor。Windows 上必须完全没有控制台窗口：
   // python.exe 是控制台程序，detached 时 CREATE_NO_WINDOW 会被忽略，用户就会看到黑窗、
   // 关掉窗等于把机器人杀了。所以优先用 pythonw.exe（GUI 子系统，没有控制台可弹）；
@@ -951,15 +947,32 @@ export function apply(ctx, rawConfig) {
     pushHistory(convKey, line)
   }
 
-  /** Model-facing preamble: where the message came from and who is speaking. */
-  const composePrompt = ({ text, convKey, senderName, isOwner, chime, quote, persona, autoSuggest }) => {
-    const isGroup = convKey.startsWith('group:')
-    const header = isGroup ? 'QQ 群聊' : 'QQ 单聊'
-    const who = isOwner
-      ? `${senderName || '主人'}（机器人主人本人：可以远程办公，直接读写工作目录、执行命令、查资料，做完再回答）`
-      : `${senderName || '群友'}（普通群友：自然聊天为主；要改文件或跑命令时先说明理由，主人批准后才继续）`
+  /**
+   * Single chat uses the original message as-is. The bot, persona and tool
+   * instructions already live in the DSH system prompt / tool registry, so
+   * repeating them here only burns context and pollutes the durable history.
+   * Only an actual quote is added, because that data is not in the message.
+   */
+  const composeC2cPrompt = (text, quote) => {
+    if (quote === undefined) return text
+    const who = quote.author || '更早的消息'
+    const kind = typeof quote.kind === 'string' ? quote.kind : 'text'
+    if (quote.resolved !== true) return `【引用了${who}的一条内容不可见的消息】\n\n${text}`
+    if (kind === 'image') return `【引用了${who}发的一张图片】\n\n${text}`
+    if (kind === 'file') return `【引用了${who}发的文件：${String(quote.text ?? '') || '（未命名）'}】\n\n${text}`
+    if (kind === 'other') return `【引用了${who}发的一条非文本消息】\n\n${text}`
+    const limit = Number.isFinite(config.quoteContextChars) ? config.quoteContextChars : 300
+    const full = String(quote.text ?? '')
+    const quoted = full.length > limit ? `${full.slice(0, limit)}…` : full
+    return `【引用了${who}的消息】\n“${quoted || '（空）'}”\n\n${text}`
+  }
+
+  /** Group chat keeps its existing envelope until its separate cleanup lands. */
+  const composeGroupPrompt = ({ text, convKey, senderName, isOwner, chime, quote }) => {
+    const isGroup = true
+    const who = senderName || '群友'
     const recent = numberImageLines(contexts.get(convKey) ?? [])
-    const parts = [`[${header}] ${who}：`]
+    const parts = [`[QQ 群聊] ${who}：`]
     if (quote !== undefined) {
       // Structured by the bot: text / image / file / other, plus the author when known.
       const who = quote.author || '一条更早的消息'
@@ -992,13 +1005,14 @@ export function apply(ctx, rawConfig) {
       ? '（这是群聊：像真人一样回 1~3 句口语。想清楚再说完，不要复述工具过程。）'
       : '（先直接回答，别铺垫；默认简短，需要细节时再用 Markdown 展开。）')
     parts.push('', '（QQ 侧支持 Markdown 渲染：标题/列表/代码块/表格都能用，表情符号可以直接用。要把本地图片或文件发给对方，先把文件写到工作目录里，然后调用 qq_send_file 工具发送（path 传绝对路径）；这样能立刻知道发成功没有。老写法 [[send_file: 绝对路径]] 仍然可用，但拿不到结果。）')
-    if (autoSuggest) {
-      parts.push('', '（私聊自动建议已开启：在写最终回答前，先调用 qq_suggest 工具提供 1~3 条用户可能继续追问的短句，每条不超过 20 字；工具返回后再写正文，正文里不要提这些建议。）')
-    }
-    // 人设只在会话的第一条消息里出现一次，之后靠会话历史记住
-    if (typeof persona === 'string' && persona.trim() !== '') parts.push('', '人设：', persona.trim())
     return parts.join('\n')
   }
+
+  const composePrompt = ({ text, convKey, senderName, isOwner, chime, quote }) => (
+    convKey.startsWith('group:')
+      ? composeGroupPrompt({ text, convKey, senderName, isOwner, chime, quote })
+      : composeC2cPrompt(text, quote)
+  )
 
   /** Ask the bot owner, then translate the answer into an approval outcome. */
   const requestDecision = ({ approvalId, convKey, approvalTarget, toolName, reason, argumentPreview, signal }) => new Promise((resolveDecision) => {
@@ -1696,10 +1710,9 @@ export function apply(ctx, rawConfig) {
         }
       }
 
-      // 人设随请求带过来；这个 Session 还没收到过就塞进提示词，之后不再重复
-      const wantsPersona = typeof body?.persona === 'string' && body.persona.trim() !== '' && !personaSent.has(sessionId)
-      const persona = wantsPersona ? body.persona : ''
-      const content = [{ type: 'text', text: composePrompt({ text: promptText, convKey, senderName, isOwner: body?.isOwner === true, chime: body?.chime === true, quote, persona, autoSuggest: !convKey.startsWith('group:') && config.c2cAutoSuggest === true }) }]
+      // Persona, reply style and tool usage are owned by DSH's system prompt and
+      // tool registry (or the bot itself); never copy them into the user turn.
+      const content = [{ type: 'text', text: composePrompt({ text: promptText, convKey, senderName, isOwner: body?.isOwner === true, chime: body?.chime === true, quote }) }]
       for (const image of deliveredImages) {
         content.push({ type: 'image', mediaType: image.mediaType, data: image.data })
       }
@@ -1733,7 +1746,6 @@ export function apply(ctx, rawConfig) {
           if (preferredMode === 'steer' && !/unknown (agent|session)|no such session|not found|不存在/i.test(message)) {
             log(`steer rejected for ${sessionId} (${message}); retrying as queue`)
             await sendPrompt(sessionId, 'queue')
-            if (wantsPersona) personaSent.add(sessionId)
             rememberInbound()
             return { ok: true, sessionId, accepted: true }
           }
@@ -1754,8 +1766,6 @@ export function apply(ctx, rawConfig) {
       } finally {
         clearTimeout(timer)
       }
-      // 提示词没送出去就不算已发：失败时下次重试人设
-      if (wantsPersona) personaSent.add(sessionId)
       rememberInbound()
       return { ok: true, sessionId, accepted: true }
     },
@@ -2938,7 +2948,7 @@ export function apply(ctx, rawConfig) {
       {
         name: "qq_suggest",
         description:
-          "为当前私聊回复设置自动建议文本（1~3 条，每条不超过 20 个汉字）。仅在「私聊自动建议」开关打开时生效；请在写最终回答前调用，工具返回后再写正文。",
+          "为当前私聊回复设置自动建议文本（1~3 条，每条不超过 20 个汉字）。仅在「私聊自动建议」开关打开时生效；请在写最终回答前调用，工具返回后再写正文，正文里不要提这些建议。此工具只服务私聊。",
         parameters: {
           type: "object", additionalProperties: false, required: ["suggestions"],
           properties: {

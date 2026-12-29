@@ -44,6 +44,12 @@ DeepSeek Harness Host 插件：把 QQ 会话映射成 DSH Session。
 
 `POST /switch-workspace` 只把目标写进每对话的 `scopes`（`id/title/path`），**不在这里创建空会话**：返回 `pending: true` 和空的 `sessionId`；只有下一条真实入站消息才按需 `sessionController.create({ cwd })` 并 `workspace.attachSession(sessionId)`。若当前绑定已经属于目标工作区则复用并返回 `already: true`。`/切回` 在尚未发消息时只撤销待生效的选择，不创建也不丢弃会话。状态文件 `scopes` 缺省时兼容旧状态，`/reset` 会保留已选工作区。
 
+## 0.10.1 单聊原文直达
+
+- **无模板转发**：`composeC2cPrompt` 在无引用时原样返回用户文本，有引用时只补被引用消息的类型、作者与截断原文；不再追加人设、工具说明、回复风格或过程旁白。旧 `persona` 字段即使由老 bot 传来也会被忽略。
+- **人设归 DSH**：移除设置页的旧人设开关与两个输入框，也移除宿主 `personaSent` 注入状态；群聊同时去掉发送者后面的「机器人主人本人 / 普通群友」标签。群聊其余提示词保持现状，留待单独设计。
+- **自动建议**：`c2cAutoSuggest` 不再往消息里注入提示，改由 `qq_suggest` 的工具说明告诉模型「正文里不要提这些建议，此工具只服务私聊」；开关、事件传递与 SDK `suggest_prompt` 展示逻辑不变。
+
 ## 0.10.0 消息桥接增强
 
 - **停止**：`POST /stop`（`{convKey}`）解析该对话当前会话，经 `sessionController.cancel` 中断正在生成的回合，保留队列；`GET /session-status` 只读返回模型、思考强度和权限快照供 `/状态` 展示。
@@ -68,7 +74,7 @@ DeepSeek Harness Host 插件：把 QQ 会话映射成 DSH Session。
 
 设置页「模型路由」可按群聊 / 私聊分别指定模型（`settings.json` 的 `modelGroup` / `modelC2c`，下拉来自宿主 `modelController.catalog()`，目录不可用退回手填）。改完对应通道的会话在下一条消息重新 `selectModel`。
 
-设置页「私聊」分区的 **私聊自动建议** 开关持久化为 `settings.json` 的 `c2cAutoSuggest`（默认 `false`）：打开后私聊提示词会要求 Agent 在最终回答前调用 `qq_suggest` 工具提供 1~3 条、每条 ≤20 字的建议；插件把 `suggest` 随 `stream` / `reply` 事件交给 bot，bot 用 SDK 的 `suggest_prompt` 显示在回复下方：有建议的流式回合全程 `input_mode=append`（逐帧递增 `msg_seq`，末帧正文后等 0.5 秒再发空正文 `state=20 append` + `suggest_prompt`）；无建议回合保持原版 `replace` / `state=10`。关闭时无提示词、工具拒绝写入、事件不带 `suggest`。
+设置页「私聊」分区的 **私聊自动建议** 开关持久化为 `settings.json` 的 `c2cAutoSuggest`（默认 `false`）：打开后私聊用户消息保持原文，不附加提示词；Agent 从 `qq_suggest` 的工具说明得知可提供 1~3 条、每条 ≤20 字的建议。插件把 `suggest` 随 `stream` / `reply` 事件交给 bot，bot 用 SDK 的 `suggest_prompt` 显示在回复下方：有建议的流式回合全程 `input_mode=append`（逐帧递增 `msg_seq`，末帧正文后等 0.5 秒再发空正文 `state=20 append` + `suggest_prompt`）；无建议回合保持原版 `replace` / `state=10`。关闭时工具拒绝写入、事件不带 `suggest`。
 
 ## 一键装机器人环境
 

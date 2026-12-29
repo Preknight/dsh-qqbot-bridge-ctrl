@@ -118,11 +118,13 @@ check(calls.create === 1, 'session created once')
 check(calls.prompt.length === 1 && calls.prompt[0].content[0].text.includes('你好'), 'prompt carries the QQ text')
 check(calls.prompt[0].mode === 'queue' && typeof calls.prompt[0].requestId === 'string', 'prompt uses queue mode with a request id')
 
-check(calls.prompt[0].content[0].text.includes('人设：') && calls.prompt[0].content[0].text.includes('你是一条会说话的鱼喵'), 'persona rides the first message of a new session')
+const firstPrompt = calls.prompt[0].content[0].text
+check(!firstPrompt.includes('你是一条会说话的鱼喵') && !firstPrompt.includes('人设：'), 'legacy persona payload is ignored (DSH owns persona)')
+check(!firstPrompt.includes('机器人主人本人') && !firstPrompt.includes('普通群友'), 'group prompt does not label the sender as owner or ordinary member')
 
 await get('/inbound', { method: 'POST', body: JSON.stringify({ convKey: 'group:g1', text: '再来一次', persona: '你是一条会说话的鱼喵' }) }).then(r => r.json())
 check(calls.create === 1 && calls.prompt.length === 2, 'second message reuses the session')
-check(!calls.prompt[1].content[0].text.includes('人设：'), 'persona is not repeated once the session has history')
+check(!calls.prompt[1].content[0].text.includes('你是一条会说话的鱼喵') && !calls.prompt[1].content[0].text.includes('人设：'), 'legacy persona is never injected into the reused session')
 
 // Turn capture: reply must travel back through the outbox.
 const onEvent = listeners.get('session/event')

@@ -4,7 +4,7 @@
  * H-13 switchTo leaves no double binding,
  * H-12 unmapped agent streams are skipped, identity-mapped deltas stay in their own session,
  * plus M-21 (approvalDefault timeout / cancelled-before-card) and
- * L-02 (selectModel/persona retry after failure).
+ * L-02 (selectModel retry after failure; legacy persona payload is ignored).
  */
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -121,7 +121,7 @@ for (let attempt = 0; attempt < 40; attempt += 1) {
 }
 check(health?.ok === true, 'health answers')
 
-// ── L-02: selectModel / persona failures are retried, not marked as done ──
+// ── L-02: selectModel failures are retried, not marked as done ──
 failNextPrompt = true
 const failedInbound = await post('/inbound', { convKey: 'group:ga', text: '第一条', persona: '人设X' })
 check(failedInbound.body?.ok !== true, 'L-02: failing prompt surfaces as a failed inbound')
@@ -129,9 +129,9 @@ const retryInbound = await post('/inbound', { convKey: 'group:ga', text: '第二
 check(retryInbound.body?.ok === true, 'L-02: retry inbound succeeds')
 check(calls.selectModel === 2, 'L-02: selectModel retried after failure')
 const retryPrompt = calls.prompt.at(-1)
-check(retryPrompt.content[0].text.includes('人设X'), 'L-02: persona retried after the failed prompt')
+check(!calls.prompt[0].content[0].text.includes('人设X') && !retryPrompt.content[0].text.includes('人设X'), 'L-02: legacy persona is not injected before or after retry')
 await post('/inbound', { convKey: 'group:ga', text: '第三条', persona: '人设X' })
-check(!calls.prompt.at(-1).content[0].text.includes('人设X'), 'L-02: persona not repeated once delivered')
+check(calls.prompt.at(-1).content[0].text.includes('第三条') && !calls.prompt.at(-1).content[0].text.includes('人设X'), 'L-02: third prompt is delivered without legacy persona')
 check(calls.selectModel === 2, 'L-02: selectModel not repeated once pinned')
 
 // ── H-12: an unmapped agent must never borrow another session's stream ──

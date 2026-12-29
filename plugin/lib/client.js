@@ -151,7 +151,6 @@ window.__ModuleLoader__.load({
       kick_confirm: ["踢人二次审批", "开启后踢人前先在你的私聊弹一张确认卡片，点了才执行"],
       interject_hook_only: ["插话只要命中钩子才判断", "开启后只有被点名/带问号/提到别名/长时间冷场才花一次判断；关闭则每攒够几条就判一次"],
       judge_score_output: ["判断用打分制", "让模型先给 0~3 分的开口意愿，再按阈值决定发不发"],
-      persona_enabled: ["启用人设", "只在新会话的第一条消息里发一次；会话已有历史就不再重复"],
       sticker_auto: ["自动配表情", "正文发完后再补一张表情；这一轮已经发过图或文件就不补"],
       quote_probe: ["引用探测（调试）", "把引用原文与来源打印到日志，排查问题时才需要"],
     }
@@ -964,21 +963,6 @@ window.__ModuleLoader__.load({
         h("button", { style: tab === "dashboard" ? Object.assign({}, T.tab, T.tabActive) : T.tab, onClick: function () { setTab("dashboard") } }, "数据仪表盘"),
         h("button", { style: tab === "stickers" ? Object.assign({}, T.tab, T.tabActive) : T.tab, onClick: function () { setTab("stickers") } }, "表情包"))
 
-      // 人设：一个大输入框一份，群聊与私聊分开
-      const personaBox = function (key, title, hint) {
-        return h("div", { key: key, style: T.card },
-          h("div", { style: T.cardHead },
-            h("span", { style: T.cardTitle }, title),
-            h("span", { style: T.hint }, hint)),
-          h("textarea", {
-            style: T.textarea,
-            rows: 8,
-            placeholder: "写这里，例如：你是一条叫「蓝色大肥鱼」的群宠，话短、带口癖「喵」，不主动聊政治和带节奏。",
-            value: value(key) === undefined ? "" : value(key),
-            onChange: function (event) { setValue(key, event.target.value) },
-          }))
-      }
-
       // 模型路由：群聊与私聊各自一套 provider / model / 推理强度。
       // 值存在宿主插件 settings.json（不属于机器人配置）；改完下一条消息起对该通道的会话重新 selectModel。
       const modelRow = function (key, title, hint) {
@@ -1145,13 +1129,6 @@ window.__ModuleLoader__.load({
             return h(Row, { key: item[0], title: item[1], hint: item[2] },
               h(Switch, { checked: !!value(item[0]), label: item[1], disabled: busy, onChange: function (next) { setValue(item[0], next) } }))
           }),
-          h("div", { style: T.sectionTitle }, "人设（只在新会话的第一条消息里发一次）"),
-          // 人设开关放在人设分区里，别再放回 SWITCHES —— 那是所有开关之后才渲染人设输入框，
-          // 任何后加的开关都会把「启用人设」和它的两个输入框拆开（已经犯过一次）。
-          h(Row, { key: "persona-enabled", title: "启用人设", hint: "只在新会话的第一条消息里发一次" },
-            h(Switch, { checked: !!value("persona_enabled"), label: "启用人设", disabled: busy, onChange: function (next) { setValue("persona_enabled", next) } })),
-          personaBox("persona_group", "群聊人设", "群聊里带的人设；留空=不启用"),
-          personaBox("persona_c2c", "私聊人设", "单聊里带的人设；留空=不启用"),
           h("div", { style: T.sectionTitle }, "群聊节奏与发送"),
           h(QuietRow, {
             key: "quiet-hours",
