@@ -42,7 +42,7 @@ const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 const dataDir = await mkdtemp(join(tmpdir(), 'qq-bridge-audit-'))
 const port = 39199
 const token = 'audit-token'
-const calls = { create: 0, prompt: [], selectModel: 0 }
+const calls = { create: 0, prompt: [], accepted: [], selectModel: 0 }
 let failNextPrompt = false
 let selectModelFails = true
 const listeners = new Map()
@@ -77,6 +77,7 @@ const controller = {
       failNextPrompt = false
       throw new Error('prompt backend down')
     }
+    calls.accepted.push(request)
     return { accepted: true }
   },
 }
@@ -139,10 +140,14 @@ const onEvent = listeners.get('session/event')
 const onStream = listeners.get('agent/assistant-stream')
 check(typeof onStream === 'function', 'agent/assistant-stream listener registered')
 const sessionA = retryInbound.body.sessionId
+const acceptedA = calls.accepted.find(request => request.sessionId === sessionA)
+const markQQ = (sessionId, request) => onEvent({ id: sessionId }, { type: 'user/message', data: { source: { kind: 'user', rpcId: request.requestId } } })
 onEvent({ id: sessionA }, { type: 'turn/start', data: { turn: 1 } })
+markQQ(sessionA, acceptedA)
 const inboundB = await post('/inbound', { convKey: 'group:gb', text: '另一个群' })
 const sessionB = inboundB.body.sessionId
 onEvent({ id: sessionB }, { type: 'turn/start', data: { turn: 1 } })
+markQQ(sessionB, calls.accepted.find(request => request.sessionId === sessionB))
 const beforeLeak = await get('/pull?since=0&wait=100').then(r => r.json())
 onStream({ agent: { id: 'unknown-agent' }, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'LEAK' } } })
 const afterLeak = await get(`/pull?since=${beforeLeak.cursor}&wait=300`).then(r => r.json())
@@ -181,6 +186,8 @@ check(judgeElapsed < 5000, `H-10: judge resolved fast (${judgeElapsed}ms)`)
 // ── M-21: timeout follows approvalDefault; cancelled approvals push no card ──
 await get('/pull?since=0&wait=100').then(r => r.json()) // keep botIsListening fresh
 const approvalHandler = listeners.get('approval/request')
+onEvent({ id: sessionA }, { type: 'turn/start', data: { turn: 2 } })
+markQQ(sessionA, acceptedA)
 const beforeTimeout = await get('/pull?since=0&wait=100').then(r => r.json())
 const timeoutDecision = await approvalHandler({ agent: { session: { id: sessionA } }, toolName: 'bash', reason: 'test' }, async () => 'delegated')
 check(timeoutDecision === 'allowed-once', 'M-21: timeout honours approvalDefault=allow')

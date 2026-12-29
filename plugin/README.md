@@ -34,7 +34,7 @@ DeepSeek Harness Host 插件：把 QQ 会话映射成 DSH Session。
 - 每条 QQ 消息 → `ctx.sessionController.prompt()`（每个会话一个 Session，首次自动 `create()`）
 - `ctx.on('session/event')` 捕获 `assistant/message`，`turn/end` 时把整轮文字推给机器人
 - `ctx.on('approval/request')` 把审批转给主人，返回 `allowed-once` / `rejected` / `cancelled`
-- 只监听已绑定的 Session，其它会话（例如 GUI 里自己开的）不会外泄到 QQ
+- 只监听已绑定的 Session，其它会话（例如 GUI 里自己开的）不会外泄到 QQ；同一绑定 Session 里的 Web / 桌面端回合也不会外泄——插件用自己为 QQ 提示词生成的 `requestId` 匹配 `user/message.source.rpcId` 判定回合来源，流式增量、正文、审批与提问都按该来源门控
 
 设置页右上角显示当前 DSH 进程加载的插件版本（`插件 vX.Y.Z`），刷新页面即可确认是否已加载新版本。
 

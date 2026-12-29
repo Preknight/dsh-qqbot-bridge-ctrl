@@ -129,7 +129,11 @@ check(!calls.prompt[1].content[0].text.includes('你是一条会说话的鱼喵'
 // Turn capture: reply must travel back through the outbox.
 const onEvent = listeners.get('session/event')
 check(typeof onEvent === 'function', 'session/event listener registered')
+const onStream = listeners.get('agent/assistant-stream')
+check(typeof onStream === 'function', 'agent/assistant-stream listener registered')
 onEvent({ id: 'session-1' }, { type: 'turn/start', data: { turn: 1 } })
+onEvent({ id: 'session-1' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: calls.prompt[1].requestId } } })
+onStream({ agent: { id: 'session-1' }, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'QQ增量' } } })
 onEvent({ id: 'session-1' }, { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '第一段' }, { type: 'tool-call', name: 'bash' }] } } })
 onEvent({ id: 'session-1' }, { type: 'tool/call', data: { name: 'bash' } })
 onEvent({ id: 'session-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第二段' }] } } })
@@ -138,6 +142,7 @@ onEvent({ id: 'session-1' }, { type: 'turn/end', data: { turn: 1, reason: 'succe
 const pulled = await get('/pull?since=0&wait=2000').then(r => r.json())
 const reply = pulled.events.find(event => event.type === 'reply')
 check(reply?.text === '第一段\n\n第二段', 'assistant text is captured')
+check(pulled.events.some(event => event.type === 'stream' && event.final === false && event.text === 'QQ增量'), 'stream deltas from a QQ turn are relayed')
 check(reply?.tools?.length === 1 && reply.tools[0] === 'bash', 'tool usage is reported')
 check(reply?.convKey === 'group:g1', 'reply is routed to the conversation')
 
@@ -148,12 +153,34 @@ onEvent({ id: 'someone-else' }, { type: 'turn/end', data: { turn: 1, reason: 'su
 const pulled2 = await get(`/pull?since=${pulled.cursor}&wait=300`).then(r => r.json())
 check(pulled2.events.length === 0, 'unrelated sessions stay private')
 
-// Approval relay: the owner decides, the outcome reaches the agent.
+// Same Session, but this turn was started in Web/Desktop: nothing may reach QQ.
+onEvent({ id: 'session-1' }, { type: 'turn/start', data: { turn: 2 } })
+onEvent({ id: 'session-1' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: 'web-rpc-not-from-qq' } } })
+onStream({ agent: { id: 'session-1' }, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'WEB STREAM ONLY' } } })
+const questionHandler = listeners.get('user-questions/request')
+check(typeof questionHandler === 'function', 'user-questions/request listener registered')
+const webQuestionResult = await questionHandler(
+  { agent: { id: 'session-1' }, questions: [{ question: 'Web 端的问题', options: [{ label: 'A' }, { label: 'B' }] }] },
+  async () => ({ answers: [{ selected: ['A'] }] }),
+)
+check(webQuestionResult?.answers?.[0]?.selected?.[0] === 'A', 'questions from a Web/Desktop turn stay with the GUI')
+onEvent({ id: 'session-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'WEB ONLY' }] } } })
 const approvalHandler = listeners.get('approval/request')
 check(typeof approvalHandler === 'function', 'approval/request listener registered')
+const webApproval = await approvalHandler({ agent: { session: { id: 'session-1' } }, toolName: 'bash', reason: 'web turn' }, async () => 'delegated')
+check(webApproval === 'delegated', 'approval from a Web/Desktop turn stays with the GUI')
+onEvent({ id: 'session-1' }, { type: 'turn/end', data: { turn: 2, reason: 'success' } })
+const pulledWeb = await get(`/pull?since=${pulled2.cursor}&wait=300`).then(r => r.json())
+check(pulledWeb.events.length === 0, 'assistant text, final reply and approval from a Web/Desktop turn are not relayed to QQ')
+
+// A QQ-origin turn on the same Session still relays its approval.
+onEvent({ id: 'session-1' }, { type: 'turn/start', data: { turn: 3 } })
+onEvent({ id: 'session-1' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: calls.prompt[1].requestId } } })
+const beforeQQApproval = await get(`/pull?since=${pulledWeb.cursor}&wait=100`).then(r => r.json())
+// Approval relay: the owner decides, the outcome reaches the agent.
 const decisionPromise = approvalHandler({ agent: { session: { id: 'session-1' } }, toolName: 'bash', reason: 'rm -rf build' }, async () => 'delegated')
 await delay(50)
-const approvalEvent = await get(`/pull?since=${pulled2.cursor}&wait=1000`).then(r => r.json()).then(body => body.events.find(event => event.type === 'approval'))
+const approvalEvent = await get(`/pull?since=${beforeQQApproval.cursor}&wait=1000`).then(r => r.json()).then(body => body.events.find(event => event.type === 'approval'))
 check(approvalEvent?.target === 'c2c:owner', 'approval goes to the owner conversation')
 check(approvalEvent?.toolName === 'bash', 'approval carries the tool name')
 const answered = await get('/approval', { method: 'POST', body: JSON.stringify({ approvalId: approvalEvent.approvalId, decision: 'allow' }) }).then(r => r.json())

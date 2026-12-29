@@ -334,6 +334,15 @@ export function apply(ctx, rawConfig) {
   const approvals = new Map()
   /** Sessions this process applied a model selection to: sessionId → pinned selection signature. */
   const selected = new Map()
+  /** rpcIds minted by this plugin for QQ-origin prompts, so host events can be matched back to this channel. */
+  const ownPromptIds = new Set()
+  /** Per-session turn origin set from the turn's first user message; absent/untrusted means not ours. */
+  const turnOrigin = new Map()
+
+  const rememberOwnPrompt = (requestId) => {
+    ownPromptIds.add(requestId)
+    while (ownPromptIds.size > 512) ownPromptIds.delete(ownPromptIds.values().next().value)
+  }
   // 拉起机器人 supervisor。Windows 上必须完全没有控制台窗口：
   // python.exe 是控制台程序，detached 时 CREATE_NO_WINDOW 会被忽略，用户就会看到黑窗、
   // 关掉窗等于把机器人杀了。所以优先用 pythonw.exe（GUI 子系统，没有控制台可弹）；
@@ -909,6 +918,7 @@ export function apply(ctx, rawConfig) {
       const agentId = String(request?.agent?.id ?? "")
       // store.convOf 是持久化的反查（sessionId → convKey），插件重启也不会丢
       let convKey = sessionToConv.get(agentId) ?? store.convOf(agentId)
+      const mappedConv = convKey
       log(`question request: agent=${agentId} conv=${convKey ?? '-'}`)
       const questions = Array.isArray(request?.questions) ? request.questions : []
       if (questions.length === 0) return next()
@@ -923,6 +933,12 @@ export function apply(ctx, rawConfig) {
           return next()
         }
         convKey = await sourceLabel(agentId)
+      }
+      // A Web/Desktop turn in the same bound Session stays in the GUI. Only a
+      // turn whose first user message came through QQ may ask its questions here.
+      if (mappedConv !== undefined && turnOrigin.get(agentId) !== 'qq') {
+        log(`question for ${agentId} left to the GUI (turn origin is not QQ)`)
+        return next()
       }
       // 一题一问：每题各自 pending + 卡片，全部答完按题序一起返回。
       // 任一题超时 / abort / 投递失败，整体失败（与旧单题行为一致）。
@@ -1742,13 +1758,17 @@ export function apply(ctx, rawConfig) {
       }
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 120000)
-      const sendPrompt = (targetId, mode = 'queue') => sessionController.prompt({
-        requestId: randomUUID(),
-        sessionId: targetId,
-        mode,
-        content,
-        clientTimeZone: 'Asia/Shanghai',
-      }, controller.signal)
+      const sendPrompt = (targetId, mode = 'queue') => {
+        const requestId = randomUUID()
+        rememberOwnPrompt(requestId)
+        return sessionController.prompt({
+          requestId,
+          sessionId: targetId,
+          mode,
+          content,
+          clientTimeZone: 'Asia/Shanghai',
+        }, controller.signal)
+      }
       try {
         try {
           await sendPrompt(sessionId, preferredMode)
@@ -2505,6 +2525,13 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  const resetTurnState = (sessionId) => {
+    pendingSuggest.delete(sessionId)
+    turns.delete(sessionId)
+    streamSegs.delete(sessionId)
+    stopStream(sessionId)
+  }
+
   ctx.on('agent/assistant-stream', (payload) => {
     if (config.streamEnabled !== true || streams.size === 0) return
     const agentId = payload?.agent?.id
@@ -2562,12 +2589,37 @@ export function apply(ctx, rawConfig) {
     const convKey = store.convOf(sessionId)
     if (convKey === undefined) return
     if (event.type === 'turn/start') {
-      turns.set(sessionId, { texts: [], tools: [], turnId: `${Date.now().toString(36)}-${sessionId.slice(-6)}`, suggestInStream: false })
-      pendingSuggest.delete(sessionId)
-      streamSegs.set(sessionId, { n: 0, delta: '' })
-      startStream(sessionId, convKey)
+      // The user/message immediately following decides the origin. Until it
+      // carries one of our rpcIds, this turn is treated as someone else's.
+      turnOrigin.set(sessionId, 'other')
+      resetTurnState(sessionId)
       return
     }
+    if (event.type === 'user/message') {
+      const source = data.source
+      if (source?.kind !== 'user') return
+      const own = typeof source.rpcId === 'string' && ownPromptIds.has(source.rpcId)
+      if (!own) {
+        turnOrigin.set(sessionId, 'other')
+        resetTurnState(sessionId)
+        log(`turn origin: ${sessionId} other (not a QQ rpcId)`)
+        return
+      }
+      turnOrigin.set(sessionId, 'qq')
+      log(`turn origin: ${sessionId} qq`)
+      // A QQ steer may join a turn already running elsewhere; start capturing
+      // from that point. Repeated QQ user/messages in one turn keep its state.
+      if (!turns.has(sessionId)) {
+        turns.set(sessionId, { texts: [], tools: [], turnId: `${Date.now().toString(36)}-${sessionId.slice(-6)}`, suggestInStream: false })
+        pendingSuggest.delete(sessionId)
+        streamSegs.set(sessionId, { n: 0, delta: '' })
+        startStream(sessionId, convKey)
+      }
+      return
+    }
+    // Parent/child agents, GUI turns and anything unresolved in this bound
+    // Session must not leak into the QQ bridge.
+    if (turnOrigin.get(sessionId) !== 'qq') return
     if (event.type === 'assistant/message') {
       const state = turns.get(sessionId)
       if (state === undefined) return
@@ -2631,6 +2683,7 @@ export function apply(ctx, rawConfig) {
       turns.delete(sessionId)
       streamSegs.delete(sessionId)
       stopStream(sessionId)
+      turnOrigin.delete(sessionId)
       // 兜底：还有没封口的增量（assistant/message 缺失的异常路径）就在收尾时封掉。
       // 已经按段封过的内容不再整体重发，否则同一段话会重复出现。
       if (seg !== undefined && String(seg.delta).trim() !== '') {
@@ -2680,6 +2733,12 @@ export function apply(ctx, rawConfig) {
       }
       // 来源用会话标题（人读得懂），取不到才回落短 id
       label = await sourceLabel(sessionId)
+    }
+    // Bound conversations only relay approvals for turns started from QQ.
+    // Unbound takeover-all sessions keep the existing opt-in behavior.
+    if (convKey !== undefined && turnOrigin.get(sessionId) !== 'qq') {
+      log(`approval for ${label} left to the GUI (turn origin is not QQ)`)
+      return next()
     }
     if (!botIsListening()) {
       // Nobody is polling the bridge: never swallow the approval, let the GUI ask.
