@@ -38,6 +38,12 @@ DeepSeek Harness Host 插件：把 QQ 会话映射成 DSH Session。
 
 设置页右上角显示当前 DSH 进程加载的插件版本（`插件 vX.Y.Z`），刷新页面即可确认是否已加载新版本。
 
+## DSH 宿主兼容性
+
+- **0.3.x**：模型目录优先读取 `modelController.catalog()`，模型切换调用 `sessionController.selectModel()`，返回结构兼容平铺对象与 `{ selected }` 包装；权限优先调用 `permissionPresets.setPreset({ sessionId, preset })`。
+- **0.2.2-rc.5 等旧宿主**：没有 `modelController` 时从注入的 `llm`（`listProviders` / `listModels` / `resolveModelInfo`）构造目录，默认项取 `agentDefaultModel.currentSelection()`；权限回退到 `permissionPresets.set(session, preset)`。工作区通过旧的 `WorkspaceRegistry` 枚举、创建后 `attachSession` 挂载。
+- **切换工作区不依赖会话搬家**：选中工作区只持久化范围；下一条真实消息才在新工作区创建并挂载会话，旧会话保留供 `/切回`。没有 `dsh-edit-file-workspace`、回环 move 路由或 move 方法不影响这条主路径；只有 `/分组` 的旧会话搬迁才尝试 move，失败时保留原会话与上下文，不重建空会话。
+
 ## 工作区与会话切换（DSH 0.3）
 
 回环 HTTP 新增三个需要 `x-bridge-token` 的路由：`POST /workspaces`、`POST /workspace-sessions`、`POST /switch-workspace`，请求体带 `convKey`。它们读取 Host 的 `workspaceRegistry.list()`；不会根据目录名猜分组。`/switch` 的 `{ target }` 可传序号、标题或 session id，响应会带 `workspace` 信息。

@@ -13,6 +13,17 @@
 
 ---
 
+## [0.11.1] - 2026-12-29
+
+### 兼容
+
+- **补齐 DSH 0.2.2-rc.5 宿主适配**：模型目录在缺少 `modelController` 时回退到旧版 `llm.listProviders()` / `llm.listModels(provider)` / `llm.resolveModelInfo(provider, model)`，默认模型取 `agentDefaultModel.currentSelection()`；`sessionController.selectModel()` 同时接受旧版 `{ selected }` 包装与 0.3 平铺返回值。QQ `/模型`、`/思考` 和设置页目录在 0.2.x 可用。
+- **兼容旧工作区与权限接口**：沿用旧 `WorkspaceRegistry.list()/resolveByPath()/create()` 与 `Workspace.attachSession()`；权限优先用 `permissionPresets.setPreset({ sessionId, preset })`，旧宿主回退到 `set(session, preset)`。切换工作区仍为下一条真实消息在新工作区创建并挂载会话，不依赖 `dsh-edit-file-workspace`、HTTP move 或会话搬家接口；搬迁失败不新建空会话、不丢上下文。
+
+### 测试
+
+- 新增 `plugin/test/legacy-host-compat.test.mjs`，用无 `modelController`、旧模型目录/返回结构及旧工作区/权限接口的宿主夹具覆盖目录、`/模型`、`/思考`、`/权限`、延迟切换工作区与挂载。Node 23 组、Python 37 组测试全部通过。
+
 ## [0.11.0] - 2026-12-29
 
 ### 新增

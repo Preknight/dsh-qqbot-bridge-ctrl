@@ -252,6 +252,83 @@ export function catalogDefault(catalog) {
   return { provider, model, reasoningEffort }
 }
 
+/** Accept both DSH 0.3's flat acknowledgement and DSH 0.2.2's `{ selected }` wrapper. */
+export function normalizeModelSelection(value) {
+  const selected = value?.selected !== null && typeof value?.selected === 'object' ? value.selected : value
+  if (selected === null || typeof selected !== 'object') return undefined
+  const provider = String(selected.provider ?? '').trim()
+  const model = String(selected.model ?? '').trim()
+  if (provider === '' || model === '') return undefined
+  return { provider, model, reasoningEffort: typeof selected.reasoningEffort === 'string' ? selected.reasoningEffort.trim() : '' }
+}
+
+/**
+ * Adapt DSH 0.2.2's LlmRuntime directory to the grouped catalog shape used by
+ * QQ commands and the settings panel. The public read calls are listProviders,
+ * listModels and resolveModelInfo; selection still flows through SessionController.
+ */
+export async function legacyModelCatalog(llm, defaults) {
+  if (llm === undefined || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') return undefined
+  const providers = await llm.listProviders()
+  const groups = []
+  for (const provider of Array.isArray(providers) ? providers : []) {
+    const providerId = String(provider?.id ?? '').trim()
+    if (providerId === '') continue
+    const listed = await llm.listModels(providerId)
+    const models = []
+    for (const item of Array.isArray(listed) ? listed : []) {
+      const id = String(item?.id ?? '').trim()
+      if (id === '') continue
+      let info = item
+      if (typeof llm.resolveModelInfo === 'function') {
+        try {
+          info = (await llm.resolveModelInfo(providerId, id)) ?? item
+        } catch (error) {
+          // One model rejecting capability lookup must not hide the rest of the directory.
+          info = item
+        }
+      }
+      const model = {
+        id,
+        name: String(info?.name ?? item?.name ?? id),
+        description: String(info?.description ?? item?.description ?? ''),
+      }
+      const efforts = Array.isArray(info?.reasoning?.efforts)
+        ? info.reasoning.efforts
+          .filter(effort => effort !== null && typeof effort === 'object' && typeof effort.id === 'string' && effort.id !== '')
+          .map(effort => ({
+            id: effort.id,
+            name: String(effort.name ?? effort.id),
+            ...(typeof effort.description === 'string' ? { description: effort.description } : {}),
+          }))
+        : []
+      if (efforts.length > 0) {
+        model.reasoning = {
+          efforts,
+          defaultEffort: typeof info?.reasoning?.defaultEffort === 'string' ? info.reasoning.defaultEffort : '',
+        }
+      }
+      models.push(model)
+    }
+    groups.push({
+      id: providerId,
+      name: String(provider?.displayName ?? provider?.name ?? providerId),
+      ...(typeof provider?.description === 'string' ? { description: provider.description } : {}),
+      models,
+    })
+  }
+  let defaultSelection
+  try {
+    defaultSelection = typeof defaults?.currentSelection === 'function' ? normalizeModelSelection(defaults.currentSelection()) : undefined
+  } catch (error) {
+    defaultSelection = undefined
+  }
+  return {
+    groups,
+    ...(defaultSelection === undefined ? {} : { default: defaultSelection }),
+  }
+}
+
 /** Apply the archived bridge's Chinese effort aliases to whatever efforts this model advertises. */
 export function resolveReasoningEffort(efforts, raw) {
   const query = normalizeQuery(raw)
@@ -1181,13 +1258,27 @@ export function apply(ctx, rawConfig) {
   }
   const modelCatalog = async () => {
     const controller = host.modelController
-    if (controller === undefined || typeof controller.catalog !== 'function') return { error: '模型目录不可用（宿主没有 modelController）' }
-    try {
-      const catalog = await controller.catalog()
-      return { catalog, rows: flattenCatalog(catalog), defaultSelection: catalogDefault(catalog) }
-    } catch (error) {
-      return { error: error instanceof Error ? error.message : String(error) }
+    let primaryError = ''
+    if (controller !== undefined && typeof controller.catalog === 'function') {
+      try {
+        const catalog = await controller.catalog()
+        return { catalog, rows: flattenCatalog(catalog), defaultSelection: catalogDefault(catalog), source: 'modelController' }
+      } catch (error) {
+        primaryError = error instanceof Error ? error.message : String(error)
+      }
     }
+    const llm = host.llm ?? (typeof ctx.get === 'function' ? ctx.get('llm') : undefined)
+    const defaults = host.agentDefaultModel ?? (typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined)
+    if (llm !== undefined && typeof llm.listProviders === 'function') {
+      try {
+        const catalog = await legacyModelCatalog(llm, defaults)
+        return { catalog, rows: flattenCatalog(catalog), defaultSelection: catalogDefault(catalog), source: 'llm' }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return { error: '模型目录不可用：' + message }
+      }
+    }
+    return { error: primaryError !== '' ? primaryError : '模型目录不可用（宿主没有 modelController 或 llm）' }
   }
   /** Effective selection of a Session through the official Host API (may resume a cold Session). */
   const sessionModelSelection = async (sessionId) => {
@@ -2000,12 +2091,14 @@ export function apply(ctx, rawConfig) {
       if (sessionId === undefined) return { ok: false, error: '当前还没有绑定会话，先发一条消息或 /切换 工作区再试' }
       const applySelection = async (selection, kind, extra = {}) => {
         try {
-          const landed = await controller.selectModel({
+          const acknowledgement = await controller.selectModel({
             sessionId,
             provider: selection.provider,
             model: selection.model,
             ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
           })
+          // DSH 0.2.2 acknowledges with { selected: {...} }; 0.3 returns the selection flat.
+          const landed = normalizeModelSelection(acknowledgement)
           const landedProvider = String(landed?.provider ?? selection.provider)
           const landedModel = String(landed?.model ?? selection.model)
           let effective = {
@@ -2145,12 +2238,13 @@ export function apply(ctx, rawConfig) {
         effortId = resolved?.effort?.id ?? ''
       }
       try {
-        const landed = await controller.selectModel({
+        const acknowledgement = await controller.selectModel({
           sessionId,
           provider: row.provider,
           model: row.id,
           ...(effortId !== '' ? { reasoningEffort: effortId } : {}),
         })
+        const landed = normalizeModelSelection(acknowledgement)
         let effective = {
           provider: row.provider,
           model: row.id,
@@ -2359,15 +2453,9 @@ export function apply(ctx, rawConfig) {
         return { ok: true, settings: merged, version: pluginVersion }
       }
       if (action === 'catalog') {
-        const controller = host.modelController
-        if (controller === undefined || typeof controller.catalog !== 'function') {
-          return { ok: false, error: '模型目录不可用（宿主没有 modelController）' }
-        }
-        try {
-          return { ok: true, catalog: await controller.catalog() }
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : String(error) }
-        }
+        const info = await modelCatalog()
+        if (info.error !== undefined) return { ok: false, error: info.error }
+        return { ok: true, catalog: info.catalog }
       }
       return { ok: true, settings: effectiveSettings(Object.assign(currentSettings(), await readSettingsFromDisk())), version: pluginVersion }
     },
@@ -3178,5 +3266,24 @@ export function apply(ctx, rawConfig) {
       host.modelController = undefined
     }
     if (host.modelController !== undefined) log('modelController attached')
+  })
+
+  // DSH 0.2.2 has no modelController, but exposes the model directory through
+  // LlmRuntime and its default selection through agentDefaultModel.
+  ctx.inject(['llm'], (lctx) => {
+    try {
+      host.llm = lctx.llm ?? (typeof lctx.get === 'function' ? lctx.get('llm') : undefined)
+    } catch (error) {
+      host.llm = undefined
+    }
+    if (host.llm !== undefined) log('llm attached')
+  })
+  ctx.inject(['agentDefaultModel'], (dctx) => {
+    try {
+      host.agentDefaultModel = dctx.agentDefaultModel ?? (typeof dctx.get === 'function' ? dctx.get('agentDefaultModel') : undefined)
+    } catch (error) {
+      host.agentDefaultModel = undefined
+    }
+    if (host.agentDefaultModel !== undefined) log('agentDefaultModel attached')
   })
 }
