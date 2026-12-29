@@ -24,6 +24,10 @@ DEFAULTS: Dict[str, Any] = {
     "chatter_batch": 8,
     "chatter_max_s": 120,
     "chatter_cooldown_s": 45,
+    # @ 锚点窗口：只读 @ 前最近几条 + @ 后短窗口内的一两条，不拿任意群图当触发器
+    "at_context_before": 2,
+    "at_context_after": 2,
+    "at_follow_window_ms": 3000,
     "interject_hook_only": True,
     "interject_cold_s": 1200,
     "judge_join_threshold": 2,

@@ -79,7 +79,7 @@ def make_bot(**rt_values):
         "targets", "pending_approvals", "pending", "queued", "recent_images", "group_state", "chime",
         "_seen_ids", "_submitted_at", "_inflight", "_inflight_at", "_rate", "_addressed_at",
         "_bot_spoke_at", "_last_sent", "_last_bot_say", "_streams", "_acks", "_pending_quotes",
-        "pool", "_judge_silent_streak", "_judge_force_at", "_judge_threshold_used",
+        "pool", "_judge_silent_streak", "_judge_force_at", "_judge_threshold_used", "_at_windows",
     ):
         setattr(bot, name, {})
     bot.pool_idx = {}

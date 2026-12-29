@@ -1061,6 +1061,27 @@ class Chatter:
 
 
 @dataclass
+class AtWindow:
+    """One explicit @ anchor plus a tiny slice of immediately adjacent chatter."""
+
+    conv_key: str
+    anchor_sender: str
+    anchor_is_owner: bool
+    anchor_line: str
+    anchor_text: str = ""
+    anchor_images: List[Dict[str, str]] = field(default_factory=list)
+    anchor_has_content: bool = True
+    quote: Optional[Dict[str, Any]] = None
+    chat: bool = False
+    before_lines: List[str] = field(default_factory=list)
+    before_images: List[List[Dict[str, str]]] = field(default_factory=list)
+    after_lines: List[str] = field(default_factory=list)
+    after_images: List[List[Dict[str, str]]] = field(default_factory=list)
+    started_at: float = field(default_factory=time.time)
+    timer: Optional[asyncio.Task] = None
+
+
+@dataclass
 class QueuedPrompt:
     """Messages that piled up while a turn was still running for this chat."""
 
@@ -1115,6 +1136,7 @@ class DSHBot(Client):
         self.pending: Dict[str, Pending] = {}
         self.queued: Dict[str, QueuedPrompt] = {}
         self.chatter: Dict[str, Chatter] = {}
+        self._at_windows: Dict[str, AtWindow] = {}
         self.recent_images: Dict[str, Tuple[List[Dict[str, str]], float]] = {}
         self._addressed_at: Dict[str, float] = {}
         self._bot_spoke_at: Dict[str, float] = {}
@@ -5080,6 +5102,111 @@ class DSHBot(Client):
             asyncio.create_task(self._group_name(group_openid))
         except Exception as error:  # noqa: BLE001 - 名字只是展示用
             log.debug("group profile warm failed: %s", error)
+
+    def _take_at_before(self, conv_key: str) -> Tuple[List[str], List[List[Dict[str, str]]]]:
+        """Consume buffered chatter only as the explicit @ anchor's immediate lead-in."""
+        entry = self.chatter.pop(conv_key, None)
+        if entry is None:
+            return [], []
+        if entry.timer is not None:
+            entry.timer.cancel()
+        limit = max(0, self.rt_int("at_context_before", 2))
+        if limit == 0:
+            return [], []
+        lines = list(entry.lines[-limit:])
+        raw_images = list(entry.images[-limit:]) if entry.images else []
+        while len(raw_images) < len(lines):
+            raw_images.insert(0, [])
+        images = [list(group) for group in raw_images[-len(lines):]] if lines else []
+        return lines, images
+
+    @staticmethod
+    def _render_at_window(window: AtWindow) -> Tuple[str, List[Dict[str, str]]]:
+        """Render the small context window with globally numbered image markers."""
+        has_context = bool(window.before_lines or window.after_lines)
+        if not has_context:
+            return window.anchor_text, list(window.anchor_images)[:4]
+        all_lines = [*window.before_lines, window.anchor_line, *window.after_lines]
+        rendered = _number_image_lines(all_lines, limit=4)
+        before_n = len(window.before_lines)
+        parts = ["【群聊 @ 上下文：节选 @ 你的消息及其紧邻的前后群聊，仅用于理解指代】"]
+        if window.before_lines:
+            parts.append("【@之前】")
+            parts.extend(rendered[:before_n])
+        parts.append("【@你的消息】")
+        parts.append(rendered[before_n])
+        if window.after_lines:
+            parts.append("【@之后】")
+            parts.extend(rendered[before_n + 1:])
+        images: List[Dict[str, str]] = []
+        for group in [*window.before_images, window.anchor_images, *window.after_images]:
+            images.extend(group)
+        return chr(10).join(parts), images[:4]
+
+    async def _at_window_timer(self, conv_key: str, window: AtWindow, delay: float) -> None:
+        try:
+            await asyncio.sleep(max(0.01, delay))
+        except asyncio.CancelledError:
+            return
+        await self._finish_at_window(conv_key, window)
+
+    async def _finish_at_window(self, conv_key: str, window: Optional[AtWindow] = None) -> None:
+        current = getattr(self, "_at_windows", {}).get(conv_key)
+        if current is None or (window is not None and current is not window):
+            return
+        self._at_windows.pop(conv_key, None)
+        if current.timer is not None and current.timer is not asyncio.current_task():
+            current.timer.cancel()
+        if not current.anchor_has_content and not current.after_lines:
+            await self.send_text(conv_key, "在的，@我并说出你的问题就行。")
+            return
+        text, images = self._render_at_window(current)
+        if current.quote is not None:
+            self._pending_quotes[conv_key] = current.quote
+        log.info(
+            "at window submit %s: anchor=%s before=%d after=%d images=%d",
+            conv_key, "content" if current.anchor_has_content else "bare", len(current.before_lines),
+            len(current.after_lines), len(images),
+        )
+        await self._submit(
+            conv_key, text, current.anchor_sender, current.anchor_is_owner, images,
+            chat=current.chat,
+        )
+
+    async def _capture_at_followup(self, window: AtWindow, message: GroupMessage, member_openid: str, text: str) -> bool:
+        """Attach a just-following ordinary message to the open @ window."""
+        current = getattr(self, "_at_windows", {}).get(window.conv_key)
+        if current is not window:
+            return False
+        limit = max(0, self.rt_int("at_context_after", 2))
+        if limit == 0 or len(window.after_lines) >= limit:
+            return False
+        images: List[Dict[str, str]] = []
+        skipped = 0
+        if getattr(message, "attachments", None):
+            images, skipped = await self._collect_images(message.attachments)
+            media_context = await self._collect_media_notes(message.attachments)
+            if media_context:
+                text = (text + "\n\n" + media_context).strip()
+            if skipped and not images:
+                text = (text + "\n（对方发来图片，但我这边解不开：只支持 png/jpg/webp/gif，可能是 HEIF 或下载失败）").strip()
+        if not text and not images:
+            return False
+        sender = self._display_name(window.conv_key, member_openid)
+        line = _history_line(
+            time.strftime("%H:%M"), sender, text,
+            _image_owners(images, sender),
+        )
+        window.after_lines.append(line)
+        window.after_images.append(images)
+        log.info(
+            "at window follow-up %s #%d/%d from %s (%d images)",
+            window.conv_key, len(window.after_lines), limit, sender, len(images),
+        )
+        if len(window.after_lines) >= limit:
+            await self._finish_at_window(window.conv_key, window)
+        return True
+
     async def _handle_group_at(self, message: GroupMessage, *, chat: bool = False) -> None:
         self._remember_id(message.id)
         self._warm_group_profile(message.group_openid or "")
@@ -5092,6 +5219,9 @@ class DSHBot(Client):
             return
         group_openid = message.group_openid or ""
         conv_key = f"group:{group_openid}"
+        existing_window = getattr(self, "_at_windows", {}).get(conv_key)
+        if existing_window is not None:
+            await self._finish_at_window(conv_key, existing_window)
         member_openid = ""
         if message.author is not None:
             member_openid = message.author.member_openid or message.author.user_openid or ""
@@ -5197,11 +5327,9 @@ class DSHBot(Client):
             text = (text + "\n\n" + media_context).strip()
         if skipped and not images:
             text = (text + "\n（对方发来图片，但我这边解不开：只支持 png/jpg/webp/gif，可能是 HEIF 或下载失败）").strip()
-        if not text and not images:
-            await self.send_text(conv_key, "在的，@我并说出你的问题就行。")
-            return
-
-        self.chime[conv_key] = {"count": 0.0, "last": time.time()}
+        has_content = bool(text or images)
+        if has_content:
+            self.chime[conv_key] = {"count": 0.0, "last": time.time()}
         quote = self._quote_of(message)
         if quote is not None:
             self._bump("quotes")
@@ -5211,14 +5339,34 @@ class DSHBot(Client):
                 for quoted in quoted_images:
                     quoted["owner"] = owner_label
                 images = (list(images) + quoted_images)[:4]
-        await self._queue_message(
-            conv_key,
-            text,
-            self._owner_label(conv_key, member_openid) if is_owner else self._display_name(conv_key, member_openid),
-            is_owner,
-            images,
-            chat=chat,
+        sender = self._owner_label(conv_key, member_openid) if is_owner else self._display_name(conv_key, member_openid)
+        before_lines, before_images = self._take_at_before(conv_key)
+        anchor_display = text if has_content else "（@了你，没有补充文字）"
+        anchor_line = _history_line(
+            time.strftime("%H:%M"), sender, anchor_display,
+            _image_owners(images, sender),
+        )
+        window = AtWindow(
+            conv_key=conv_key,
+            anchor_sender=sender,
+            anchor_is_owner=is_owner,
+            anchor_line=anchor_line,
+            anchor_text=text,
+            anchor_images=images,
+            anchor_has_content=has_content,
             quote=quote,
+            chat=chat,
+            before_lines=before_lines,
+            before_images=before_images,
+        )
+        if not hasattr(self, "_at_windows"):
+            self._at_windows = {}
+        self._at_windows[conv_key] = window
+        delay = max(0.01, self.rt_float("at_follow_window_ms", 3000.0) / 1000.0)
+        window.timer = asyncio.create_task(self._at_window_timer(conv_key, window, delay))
+        log.info(
+            "at window opened %s: %s, before=%d, wait=%.2fs",
+            conv_key, "content" if has_content else "bare", len(before_lines), delay,
         )
 
     async def on_group_at_message_create(self, message: GroupMessage) -> None:
@@ -5279,11 +5427,16 @@ class DSHBot(Client):
                 return
             if decision in ("command", "addressed"):
                 self._addressed_at[conv_key] = time.time()
-                stale = self.chatter.pop(conv_key, None)
-                if stale is not None and stale.timer is not None:
-                    stale.timer.cancel()
+                if decision == "command":
+                    # 指令不继承闲聊缓冲；被点名/确实 @ 时则把最近闲聊留给 @ 上下文窗口。
+                    stale = self.chatter.pop(conv_key, None)
+                    if stale is not None and stale.timer is not None:
+                        stale.timer.cancel()
                 log.info("treat as addressed (mention=%s name=%s cmd=%s)", mentioned, named, commanded)
                 await self._handle_group_at(message, chat=False)
+                return
+            window = getattr(self, "_at_windows", {}).get(conv_key)
+            if window is not None and await self._capture_at_followup(window, message, member_openid, text):
                 return
             if self.rt_str("group_mode", "A").strip().upper() == "B":
                 await self._plan_b(conv_key, message, member_openid)

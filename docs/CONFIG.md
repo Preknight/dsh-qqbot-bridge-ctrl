@@ -56,6 +56,9 @@
 |---|---|---|
 | `chatter_batch` | `8` | 攒够几条群消息触发一次“要不要插话”的判断 |
 | `chatter_max_s` | `120` | 最长等待多久强制判断一次 |
+| `at_context_before` | `2` | @ 锚点前附带最近几条闲聊（`0` 关闭） |
+| `at_context_after` | `2` | @ 锚点后最多收集几条紧随的普通消息（`0` 关闭） |
+| `at_follow_window_ms` | `3000` | 等待 @ 后续消息的毫秒数；收满 `at_context_after` 条会提前提交 |
 | `chatter_cooldown_s` | `45` | 判断后冷却，避免刷屏 |
 | `bot_say_memory_s` | `300` | “我刚说过什么”的记忆窗口 |
 | `quiet_hours` | 空（不静默） | 静默时段（@ 仍会回），格式 `HH:MM-HH:MM` |
