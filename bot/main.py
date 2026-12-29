@@ -130,6 +130,9 @@ NO_REPLY_MARK = "[NO_REPLY]"
 JOIN_MARK_RE = re.compile(r"\[\[\s*join\s*[:：]?\s*([0-3])\s*(?:[)）]\s*)*\]{1,2}", re.IGNORECASE)
 # 连 JOIN_MARK_RE 都无法识别的残缺标记（如 "[[join:2"）：只在行首兜底整行隐藏。
 JOIN_LEAK_LINE_RE = re.compile(r"(?im)^[ \t]*\[\[\s*join\b[^\n\r]*")
+JOIN_LEADING_RE = re.compile(r"^\[\[\s*join\b[^\n\r]*")
+NO_REPLY_ONLY_RE = re.compile(r"^\[NO_REPLY\]$", re.IGNORECASE)
+INBOUND_SLASH_ESCAPE = "\\/"
 C2C_SUGGEST_LIMIT = 3
 C2C_SUGGEST_CHARS = 20
 
@@ -157,6 +160,84 @@ SEND_FILE_MARK = re.compile(r"\[\[(?:send_file|send_image|发送文件|发图)\s
 # 模型用这些标记控制行为；**任何发给 QQ 的正文都必须先去掉**，否则标记会原样出现在气泡里。
 # 末尾不完整的标记（流式还没流完，如 "[[join:"）也要先藏起来，等它写完整。
 STREAM_HOLD_RE = re.compile(r"\[\[[^\]]*$")
+
+def extract_protocol_join(text: str):
+    """只在开头识别 join 协议标记，返回 (score, 正文, malformed)。
+
+    正文中间、句尾或代码区里的字面标记不在协议位置，应原样保留。
+    """
+    raw = str(text or "")
+    leading = raw.lstrip()
+    match = JOIN_MARK_RE.match(leading)
+    if match is not None:
+        rest = leading[match.end():]
+        if rest.startswith("\r\n"):
+            rest = rest[2:]
+        elif rest.startswith(("\r", "\n")):
+            rest = rest[1:]
+        return int(match.group(1)), rest.lstrip(), False
+    if JOIN_LEADING_RE.match(leading):
+        line = JOIN_LEAK_LINE_RE.match(leading)
+        rest = leading[line.end():] if line is not None else ""
+        return None, rest.lstrip("\r\n").lstrip(), True
+    return None, raw, False
+
+
+def is_no_reply_only(text: str) -> bool:
+    """整条消息只由一个 NO_REPLY 控制标记组成时才判为静默指令。"""
+    return NO_REPLY_ONLY_RE.fullmatch(str(text or "").strip()) is not None
+
+
+def _is_media_directive_line(line: str) -> bool:
+    """一行只含 sticker / send_file 标记（可有空白）时才是媒体协议行。"""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    remainder = STICKER_MARK.sub("", stripped)
+    remainder = SEND_FILE_MARK.sub("", remainder).strip()
+    return remainder == ""
+
+
+def extract_media_directives(text: str):
+    """只从正文（不在围栏代码块内）的独立媒体协议行提取指令。"""
+    stickers = []
+    paths = []
+    for line in _iter_media_protocol_lines(text):
+        stickers.extend(m.strip() for m in STICKER_MARK.findall(line))
+        paths.extend(m.strip() for m in SEND_FILE_MARK.findall(line))
+    return stickers, paths
+
+
+def _media_protocol_line_numbers(text: str):
+    """产出位于 Markdown 围栏代码块之外的媒体协议行 (行号, 内容)。"""
+    fence_char = ""
+    fence_len = 0
+    for index, line in enumerate(str(text or "").splitlines()):
+        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence_char:
+            if (fence is not None and fence.group(1)[0] == fence_char
+                    and len(fence.group(1)) >= fence_len and not fence.group(2).strip()):
+                fence_char = ""
+                fence_len = 0
+            continue
+        if fence is not None:
+            fence_char = fence.group(1)[0]
+            fence_len = len(fence.group(1))
+            continue
+        if _is_media_directive_line(line):
+            yield index, line
+
+
+def _iter_media_protocol_lines(text: str):
+    """逐行产出位于 Markdown 围栏代码块之外的媒体协议行。"""
+    for _index, line in _media_protocol_line_numbers(text):
+        yield line
+
+
+def _strip_media_directive_lines(text: str) -> str:
+    """删除正文中的独立媒体指令行，保留行内字面标记和围栏代码块。"""
+    directives = {index for index, _line in _media_protocol_line_numbers(text)}
+    return "\n".join(line for index, line in enumerate(str(text or "").splitlines()) if index not in directives)
 
 
 def effective_cmd_only(rt, at_only: bool) -> bool:
@@ -198,15 +279,13 @@ def group_filter_decision(mentioned: bool, named: bool, commanded: bool, at_only
     return "chatter"
 
 def clean_marks(text: str) -> str:
-    """去掉控制标记（[[join:N]] / [NO_REPLY] / [[send_file:…]] / [[sticker:…]]）与末尾未完成的标记。"""
+    """只清理协议位置的控制标记；正文中引用的字面标记必须原样保留。"""
     out = str(text or "")
-    for pattern in (JOIN_MARK_RE, SEND_FILE_MARK, STICKER_MARK):
-        out = pattern.sub("", out)
-    out = JOIN_LEAK_LINE_RE.sub("", out)
-    if NO_REPLY_MARK in out:
-        out = out.replace(NO_REPLY_MARK, "")
-    out = STREAM_HOLD_RE.sub("", out)
-    return out
+    _score, out, _malformed = extract_protocol_join(out)
+    if is_no_reply_only(out):
+        return ""
+    out = _strip_media_directive_lines(out)
+    return STREAM_HOLD_RE.sub("", out).strip()
 
 # 扩展名 → QQ 富媒体 file_type（1 图片 2 视频 3 语音 4 文件）
 FILE_TYPES = {
@@ -349,6 +428,18 @@ def clean_content(content: Optional[str]) -> str:
     text = QAT_USER_RE.sub(lambda hit: "@群友" + short_id(hit.group(1)).upper(), text)
     text = INLINE_TAG.sub("", text)
     return " ".join(text.split()).strip()
+
+
+def decode_inbound_slash_escape(text: str):
+    """解码开头的字面斜杠转义，返回 (正文, 是否已转义)。
+
+    源文本用反斜杠加半角斜杠（U+005C U+002F）表示字面量，不依赖 markdown/注释语义。
+    只有整条消息开头这一个组合生效；解码后本次消息不再参与任何指令路由。
+    """
+    raw = str(text or "")
+    if raw.startswith(INBOUND_SLASH_ESCAPE):
+        return "/" + raw[len(INBOUND_SLASH_ESCAPE):], True
+    return raw, False
 
 
 # Unnumbered image placeholders stored in history lines. They become [图片N]
@@ -2779,7 +2870,7 @@ class DSHBot(Client):
         upload inside it froze every later event (DSH looked finished while QQ
         showed nothing). Uploads therefore run as background tasks.
         """
-        if not (SEND_FILE_MARK.search(text) or STICKER_MARK.search(text)):
+        if not any(extract_media_directives(text)):
             return
 
         async def runner() -> None:
@@ -2798,7 +2889,7 @@ class DSHBot(Client):
     async def _dispatch_files(self, conv_key: str, text: str) -> str:
         """Send [[send_file: path]] / [[sticker: name]] payloads, return the rest."""
         problems: List[str] = []
-        stickers = [match.strip() for match in STICKER_MARK.findall(text)]
+        stickers, paths = extract_media_directives(text)
         if stickers:
             target = self.targets.get(conv_key) or self._target_from_key(conv_key)
             for name in stickers:
@@ -2809,15 +2900,14 @@ class DSHBot(Client):
                     continue
                 if target is not None:
                     await self._send_file(target, resolved)
-            text = STICKER_MARK.sub("", text).strip()
-            if not text:
+            text = _strip_media_directive_lines(text).strip()
+            if not text and not paths:
                 return ""
-        paths = [match.strip() for match in SEND_FILE_MARK.findall(text)]
         if not paths:
-            return text
+            return _strip_media_directive_lines(text).strip()
         target = self.targets.get(conv_key) or self._target_from_key(conv_key)
         if target is None:
-            return SEND_FILE_MARK.sub("", text).strip()
+            return _strip_media_directive_lines(text).strip()
         for path in paths:
             allowed = self._allowed_file(path)
             if allowed is None:
@@ -2837,7 +2927,7 @@ class DSHBot(Client):
                 problems.append(f"{Path(allowed).name}：平台拒绝发送")
         if problems:
             await self.send_text(conv_key, "⚠ 有文件没发出去：" + "；".join(problems[:4]))
-        return SEND_FILE_MARK.sub("", text).strip()
+        return _strip_media_directive_lines(text).strip()
 
     # -- ack watchdog ------------------------------------------------------- #
     def _arm_ack(self, conv_key: str) -> None:
@@ -3825,10 +3915,8 @@ class DSHBot(Client):
                 log.info("turn %s already streamed; dropping durable duplicate for %s", turn_id or "-", conv_key)
                 await self._drain_queued(conv_key)
                 return
-            join_match = JOIN_MARK_RE.search(text)
-            join_score = int(join_match.group(1)) if join_match else None
-            if join_match:
-                text = JOIN_MARK_RE.sub("", text).strip()
+            join_score, text, join_malformed = extract_protocol_join(text)
+            if join_score is not None:
                 self._bump("judge_score%d" % join_score)
                 threshold = self._judge_thresholds().get(conv_key, self.rt_int("judge_join_threshold", 2))
                 if self._chat_turns.get(conv_key) and join_score < threshold:
@@ -3848,11 +3936,10 @@ class DSHBot(Client):
                     self._bump("judge_silent")
                     await self._drain_queued(conv_key)
                     return
-            elif JOIN_LEAK_LINE_RE.search(text):
+            elif join_malformed:
                 # 兜底：解析失败但明显是残缺 join 标记，也不能把 "[[join:2" 发到 QQ。
                 log.warning("malformed join marker stripped in %s", conv_key)
-                text = JOIN_LEAK_LINE_RE.sub("", text).strip()
-            if NO_REPLY_MARK in text:
+            if is_no_reply_only(text):
                 if self._chat_turns.pop(conv_key, False):
                     self._judge_streaks()[conv_key] = self._judge_streaks().get(conv_key, 0) + 1
                     self._bump("judge_silent")
@@ -3861,14 +3948,14 @@ class DSHBot(Client):
                     return
                 # A real question (@ or private chat) must never be answered with silence.
                 log.warning("model tried to stay silent on a directed message in %s; answering instead", conv_key)
-                text = text.replace(NO_REPLY_MARK, "").strip() or "在的，你说。"
+                text = "在的，你说。"
             if self._chat_turns.pop(conv_key, False):
                 self._judge_streaks()[conv_key] = 0
                 self._bump("judge_spoke")
                 self._bump_judge_daily(conv_key, "spoke")
-            had_media = bool(SEND_FILE_MARK.search(text) or STICKER_MARK.search(text))
+            had_media = any(extract_media_directives(text))
             self._spawn_files(conv_key, text)
-            text = STICKER_MARK.sub("", SEND_FILE_MARK.sub("", text)).strip()
+            text = clean_marks(text).strip()
             if had_media and not text:
                 # 文件本身就是这轮的全部内容，不必再说"没有文字输出"
                 await self._drain_queued(conv_key)
@@ -4077,11 +4164,12 @@ class DSHBot(Client):
         if turn_id and turn_id in self._streamed_turns:
             log.info("duplicate final stream segment for turn %s ignored", turn_id)
             return
-        # [[join:N]] / [NO_REPLY] 是整轮判定标记，必须留给 durable reply 统一裁决，
-        # 不能提前把带标记的正文发出去或误判为已回复。
-        if JOIN_MARK_RE.search(raw) or JOIN_LEAK_LINE_RE.search(raw) or NO_REPLY_MARK in raw:
+        # 协议位置上的 join / NO_REPLY 是整轮判定标记，必须留给 durable reply 统一裁决。
+        # 正文中间引用的字面标记不是控制指令，照常作为普通文字发出。
+        join_score, after_join, join_malformed = extract_protocol_join(raw)
+        if join_score is not None or join_malformed or is_no_reply_only(raw) or is_no_reply_only(after_join):
             return
-        had_media = bool(SEND_FILE_MARK.search(raw) or STICKER_MARK.search(raw))
+        had_media = any(extract_media_directives(raw))
         if had_media:
             self._spawn_files(conv_key, raw)
         text = clean_marks(raw).strip()
@@ -4926,6 +5014,7 @@ class DSHBot(Client):
             self._remember_member(conv_key, member_openid, _author_nick(message))
         # 先补名字，再去掉开头那次「@我」——闲聊转录里保留全部 @，这里只处理点名的这条
         text = self._strip_self_mention(conv_key, self._humanize_mentions(conv_key, text))
+        text, slash_escaped = decode_inbound_slash_escape(text)
         if getattr(message, "attachments", None):
             self._bump("group_images")
         self._pool_incoming(message, "group", group_openid, conv_key, short_id(member_openid))
@@ -4938,9 +5027,10 @@ class DSHBot(Client):
         self._last_group_at[conv_key] = time.time()
         if not is_owner and member_openid:
             is_owner = await self._bind_group_owner_by_role(group_openid, member_openid)
-        lowered = text.lower()
+        # 转义后的 "/" 只作为给模型看的字面正文，本次不进入任何指令路由。
+        lowered = "\x00" if slash_escaped else text.lower()
 
-        if text in BIND_COMMANDS:
+        if not slash_escaped and text in BIND_COMMANDS:
             if not is_owner:
                 await self.send_text(conv_key, "只有机器人主人才能绑定群主。")
                 return
@@ -5151,6 +5241,7 @@ class DSHBot(Client):
         is_owner = user_openid == self.owner_openid
 
         text = clean_content(message.content)
+        text, slash_escaped = decode_inbound_slash_escape(text)
         self._pool_incoming(message, "c2c", user_openid, conv_key, f"用户{short_id(user_openid)}")
         # 提问待答时，这个会话里发来的文本就是「其他」自定义答案，不再走普通对话
         pending_qid = next((qid for qid, conv in self._pending_questions.items() if conv == conv_key), None)
@@ -5167,8 +5258,8 @@ class DSHBot(Client):
             except Exception as error:  # noqa: BLE001
                 log.warning("custom answer delivery failed: %s", error)
                 self._pending_questions.pop(pending_qid, None)
-        lowered = text.lower()
-        decision, approval_id = parse_decision(text)
+        lowered = "\x00" if slash_escaped else text.lower()
+        decision, approval_id = (None, None) if slash_escaped else parse_decision(text)
         if decision is not None:
             if not is_owner:
                 await self.send_text(conv_key, "只有主人可以审批。")

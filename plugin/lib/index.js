@@ -61,15 +61,15 @@ export const DEFAULT_CONFIG = {
 
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const JOIN_MARK_SOURCE = '\\[\\[\\s*join\\s*[:：]?\\s*([0-3])\\s*(?:[)）]\\s*)*\\]{1,2}'
-const JOIN_MARK_RE = new RegExp(JOIN_MARK_SOURCE, 'i')
-const JOIN_MARK_GLOBAL_RE = new RegExp(JOIN_MARK_SOURCE, 'gi')
+const JOIN_MARK_RE = new RegExp('^' + JOIN_MARK_SOURCE, 'i')
 
-/** Tolerant parse for model-written join markers (e.g. [[join:2]], [[join:2)]]). */
+/** Tolerant parse for a junction marker at the protocol position (leading whitespace allowed only). */
 export function parseJoinMark(text) {
   const raw = String(text ?? '')
-  const match = raw.match(JOIN_MARK_RE)
+  const leading = raw.replace(/^\s+/, '')
+  const match = leading.match(JOIN_MARK_RE)
   if (match === null) return { score: null, text: raw }
-  return { score: Number(match[1]), text: raw.replace(JOIN_MARK_GLOBAL_RE, '').trim() }
+  return { score: Number(match[1]), text: leading.slice(match[0].length).replace(/^[\r\n]+/, '').trim() }
 }
 
 /** Supervisor argv for a DSH-owned start (force desired_running on) or a manual restart. */

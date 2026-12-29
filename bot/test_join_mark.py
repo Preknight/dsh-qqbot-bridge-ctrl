@@ -29,11 +29,12 @@ def main():
         ('[[join：2）]]' + chr(10) + '你好', '你好'),
         ('[[join:2]]' + chr(10) + '第二行', '第二行'),
         ('[[join:2' + chr(10) + '缺括号也要藏', '缺括号也要藏'),
-        ('看正文 [[join:2)]] 后面', '看正文  后面'),
+        # 只有协议位置的标记才生效；正文里引用的字面标记原样保留
+        ('看正文 [[join:2)]] 后面', '看正文 [[join:2)]] 后面'),
     ]
     for raw, expected in clean_cases:
         out = M.clean_marks(raw).strip()
-        ok = out == expected and '[[join' not in out
+        ok = out == expected
         print(('ok   ' if ok else 'FAIL ') + f'清洗 {raw!r} -> {out!r}')
         failures += 0 if ok else 1
 
@@ -45,6 +46,17 @@ def main():
     bad = '[[join:5]]'
     ok = M.JOIN_MARK_RE.search(bad) is None
     print(('ok   ' if ok else 'FAIL ') + '越界分数不匹配')
+    failures += 0 if ok else 1
+
+    score, body, malformed = M.extract_protocol_join('  [[join:2)]]\n想接一句')
+    ok = score == 2 and body == '想接一句' and malformed is False
+    print(('ok   ' if ok else 'FAIL ') + '协议开头（允许前导空白）才解析')
+    failures += 0 if ok else 1
+
+    inline = '正文里举例 [[join:2]] 不是指令'
+    score, body, malformed = M.extract_protocol_join(inline)
+    ok = score is None and body == inline and malformed is False
+    print(('ok   ' if ok else 'FAIL ') + '正文中间的 join 字面量不解析')
     failures += 0 if ok else 1
 
     print('ALL PASS' if failures == 0 else f'{failures} FAILED')
