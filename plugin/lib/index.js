@@ -324,8 +324,10 @@ export function apply(ctx, rawConfig) {
   const host = {}
   /** Live per-session turn capture: sessionId → { texts, tools }. */
   const turns = new Map()
-  /** Recent group chatter per conversation, so a mention carries context. */
+  /** Recent group messages per conversation, for /status and history bookkeeping. */
   const contexts = new Map()
+  /** Undelivered group chatter (contextOnly); consumed by the next real prompt. */
+  const pendingContexts = new Map()
   /** Truncated tool arguments per "sessionId:callId", shown in approvals. */
   const callArguments = new Map()
   /** Pending approval questions: approvalId → finish(outcome). */
@@ -937,13 +939,19 @@ export function apply(ctx, rawConfig) {
     return text.includes('【闲聊模式】') || text.includes('【群聊插话判断】') || text.includes('【群里最近的原文】')
   }
 
-  const remember = (convKey, line) => {
+  const remember = (convKey, line, asPending = false) => {
     if (looksLikePrompt(line)) return
     const list = contexts.get(convKey) ?? []
     const stamped = `[${stamp()}] ${stripHints(line)}`
     list.push(stamped)
     if (list.length > config.contextLines) list.splice(0, list.length - config.contextLines)
     contexts.set(convKey, list)
+    if (asPending) {
+      const pending = pendingContexts.get(convKey) ?? []
+      pending.push(stamped)
+      if (pending.length > config.contextLines) pending.splice(0, pending.length - config.contextLines)
+      pendingContexts.set(convKey, pending)
+    }
     pushHistory(convKey, line)
   }
 
@@ -967,12 +975,15 @@ export function apply(ctx, rawConfig) {
     return `【引用了${who}的消息】\n“${quoted || '（空）'}”\n\n${text}`
   }
 
-  /** Group chat keeps its existing envelope until its separate cleanup lands. */
-  const composeGroupPrompt = ({ text, convKey, senderName, isOwner, chime, quote }) => {
-    const isGroup = true
+  /**
+   * Group chat only adds data DSH cannot know: who spoke, the quoted content,
+   * and chatter that was deliberately held back from the Session.
+   * Everything already submitted is in the Session history; style and tool
+   * instructions belong to DSH's system prompt / tool registry.
+   */
+  const composeGroupPrompt = ({ text, convKey, senderName, quote }) => {
     const who = senderName || '群友'
-    const recent = numberImageLines(contexts.get(convKey) ?? [])
-    const parts = [`[QQ 群聊] ${who}：`]
+    const parts = [`[群聊] ${who}：`]
     if (quote !== undefined) {
       // Structured by the bot: text / image / file / other, plus the author when known.
       const who = quote.author || '一条更早的消息'
@@ -995,22 +1006,16 @@ export function apply(ctx, rawConfig) {
       }
     }
     parts.push(text)
-    if (isGroup && recent.length > 0) {
-      parts.push('', '最近的群聊记录（只作上下文，不必逐条回应）：', ...recent)
+    const pending = numberImageLines(pendingContexts.get(convKey) ?? [])
+    if (pending.length > 0) {
+      parts.push('', '此前的群聊消息（仅作上下文）：', ...pending)
     }
-    if (chime) {
-      parts.push('', '这条不是点名问你，是你自己决定要不要插话：觉得没必要就只回 [NO_REPLY]。')
-    }
-    parts.push('', isGroup && !isOwner
-      ? '（这是群聊：像真人一样回 1~3 句口语。想清楚再说完，不要复述工具过程。）'
-      : '（先直接回答，别铺垫；默认简短，需要细节时再用 Markdown 展开。）')
-    parts.push('', '（QQ 侧支持 Markdown 渲染：标题/列表/代码块/表格都能用，表情符号可以直接用。要把本地图片或文件发给对方，先把文件写到工作目录里，然后调用 qq_send_file 工具发送（path 传绝对路径）；这样能立刻知道发成功没有。老写法 [[send_file: 绝对路径]] 仍然可用，但拿不到结果。）')
     return parts.join('\n')
   }
 
-  const composePrompt = ({ text, convKey, senderName, isOwner, chime, quote }) => (
+  const composePrompt = ({ text, convKey, senderName, quote }) => (
     convKey.startsWith('group:')
-      ? composeGroupPrompt({ text, convKey, senderName, isOwner, chime, quote })
+      ? composeGroupPrompt({ text, convKey, senderName, quote })
       : composeC2cPrompt(text, quote)
   )
 
@@ -1311,6 +1316,7 @@ export function apply(ctx, rawConfig) {
       if (convKey === '') return { ok: false, error: 'convKey required' }
       await store.unbind(convKey)
       contexts.delete(convKey)
+      pendingContexts.delete(convKey)
       log(`conversation reset: ${convKey}`)
       return { ok: true, convKey }
     },
@@ -1377,6 +1383,7 @@ export function apply(ctx, rawConfig) {
       if (!already) {
         workspaceEnsured.delete(convKey)
         contexts.delete(convKey)
+        pendingContexts.delete(convKey)
       }
       if (!already) log(`workspace selected: ${convKey} → ${workspace.title} (${workspace.path}), session deferred, was=${previous ?? 'none'}`)
       // 不调用 sessionController.create：用户可能只是看看、改选或马上选旧会话。
@@ -1406,6 +1413,7 @@ export function apply(ctx, rawConfig) {
         const restored = await store.switchBack(convKey)
         if (restored === undefined) return { ok: false, error: '没有可切回的会话' }
         contexts.delete(convKey)
+        pendingContexts.delete(convKey)
         workspaceEnsured.delete(convKey)
         const restoredWorkspace = rows.find(row => row.sessionIds.includes(String(restored)))
         await rememberWorkspace(convKey, restoredWorkspace)
@@ -1424,6 +1432,7 @@ export function apply(ctx, rawConfig) {
       const previous = store.sessionOf(convKey)
       await store.switchTo(convKey, sessionId)
       contexts.delete(convKey)
+      pendingContexts.delete(convKey)
       workspaceEnsured.delete(convKey)
       const owner = rows.find(row => row.sessionIds.includes(String(sessionId)))
       await rememberWorkspace(convKey, owner)
@@ -1576,20 +1585,23 @@ export function apply(ctx, rawConfig) {
       const labelBody = [preview(stripHints(text), 200), rememberMarks].filter(part => part !== '').join(' ')
       const singleLine = formatSpeakerLine(senderName || '群友', (labelBody || '[图片]') + quoteMark)
       const promptText = hasMarks ? text : placeImageMarks(text, imageMarks)
-      const rememberInbound = () => {
+      const rememberInbound = (asPending = false) => {
+        // A real prompt consumes everything held back previously; a new
+        // contextOnly batch replaces the old batch instead of accumulating it.
+        pendingContexts.delete(convKey)
         if (historyLines.length > 0) {
           historyLines.forEach((line, index) => {
             const marked = index === historyLines.length - 1 ? `${line}${quoteMark}` : line
-            if (!looksLikePrompt(marked)) remember(convKey, unnumberImageMarks(marked))
+            if (!looksLikePrompt(marked)) remember(convKey, unnumberImageMarks(marked), asPending)
           })
           return
         }
-        if (!looksLikePrompt(text) && !looksLikePrompt(singleLine)) remember(convKey, unnumberImageMarks(singleLine))
+        if (!looksLikePrompt(text) && !looksLikePrompt(singleLine)) remember(convKey, unnumberImageMarks(singleLine), asPending)
       }
 
       // Background group chatter: keep it as context, never start a turn for it.
       if (body?.contextOnly === true) {
-        rememberInbound()
+        rememberInbound(true)
         return { ok: true, buffered: true }
       }
 
@@ -1712,7 +1724,7 @@ export function apply(ctx, rawConfig) {
 
       // Persona, reply style and tool usage are owned by DSH's system prompt and
       // tool registry (or the bot itself); never copy them into the user turn.
-      const content = [{ type: 'text', text: composePrompt({ text: promptText, convKey, senderName, isOwner: body?.isOwner === true, chime: body?.chime === true, quote }) }]
+      const content = [{ type: 'text', text: composePrompt({ text: promptText, convKey, senderName, quote }) }]
       for (const image of deliveredImages) {
         content.push({ type: 'image', mediaType: image.mediaType, data: image.data })
       }

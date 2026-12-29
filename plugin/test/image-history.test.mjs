@@ -100,6 +100,9 @@ let response = await inbound({ convKey, text: '', senderName: '主人（𝒟𝒶
 check(response.ok === true && response.accepted === true, 'image-only inbound accepted', JSON.stringify(response))
 check(lastImageParts().map(part => part.data).join(',') === 'AAA,BBB', 'two image parts delivered in order')
 check(lastPromptText().includes('[图片1] [图片2]'), 'current message shows [图片1] [图片2]', lastPromptText().slice(-200))
+check(lastPromptText().startsWith('[群聊] 主人') && !lastPromptText().includes('最近的群聊记录')
+  && !lastPromptText().includes('先直接回答') && !lastPromptText().includes('QQ 侧支持 Markdown')
+  && !lastPromptText().includes('qq_send_file'), 'group prompt keeps the speaker label without generic style or tool boilerplate', lastPromptText().slice(0, 500))
 let lines = await historyLines()
 check(lines.some(line => line.includes('主人（𝒟𝒶𝒾𝓈𝒾）:[图片1] [图片2]')),
   'history row keeps sender and tight multi-image colon', JSON.stringify(lines.slice(-2)))
@@ -109,8 +112,8 @@ const imgC = { mediaType: 'image/png', data: 'CCC' }
 response = await inbound({ convKey, text: '看这个', senderName: '群友B', images: [imgC] })
 check(response.ok === true, 'text+image inbound accepted')
 check(lastPromptText().includes('看这个 [图片1]'), 'current message numbers its own single image', lastPromptText().slice(-220))
-check(lastPromptText().includes('最近的群聊记录') && lastPromptText().includes('主人（𝒟𝒶𝒾𝓈𝒾）:[图片1] [图片2]'),
-  'prompt context keeps the previous numbered row', lastPromptText().slice(-400))
+check(!lastPromptText().includes('最近的群聊记录') && !lastPromptText().includes('主人（𝒟𝒶𝒾𝓈𝒾）:[图片'),
+  'already delivered group chatter is not copied into the next prompt', lastPromptText().slice(-400))
 lines = await historyLines()
 check(lines.some(line => line.includes('群友B: 看这个 [图片3]')),
   'history numbering continues across messages (3)', JSON.stringify(lines.slice(-2)))
@@ -128,7 +131,7 @@ response = await inbound({
 })
 check(response.ok === true, 'invalid images skipped, valid image accepted')
 check(lastImageParts().map(part => part.data).join(',') === 'DDD', 'only the valid image is delivered')
-const currentBody = lastPromptText().split('最近的群聊记录')[0]
+const currentBody = lastPromptText().split('此前的群聊消息（仅作上下文）：')[0]
 check(currentBody.includes('[图片1]') && !currentBody.includes('[图片3]'),
   'numbering counts only delivered images', currentBody.slice(-120))
 lines = await historyLines()
@@ -178,6 +181,8 @@ response = await inbound({
 })
 check(response.ok === true && response.buffered === true && calls.prompt.length === beforePrompts,
   'contextOnly only buffers context', JSON.stringify(response))
+check(!lastPromptText().includes('此前的群聊消息（仅作上下文）：') && !lastPromptText().includes('群友F'),
+  'contextOnly does not mutate an already delivered prompt')
 lines = await historyLines()
 check(lines.some(line => line.includes('群友F: [图片9]'))
   && lines.some(line => line.includes('群友G:[图片10] [图片11]')),
@@ -195,6 +200,9 @@ response = await inbound({
   ],
 })
 check(response.ok === true, 'long text+images accepted')
+const promptWithPending = lastPromptText()
+check(promptWithPending.includes('此前的群聊消息（仅作上下文）：') && promptWithPending.includes('群友F')
+  && promptWithPending.includes('群友G'), 'the next real prompt carries undelivered group chatter once', promptWithPending.slice(-700))
 lines = await historyLines()
 const longLine = lines.find(line => line.includes('群友H:')) ?? ''
 check(longLine.includes('[图片12]') && longLine.includes('[图片13]'),
@@ -210,6 +218,8 @@ check(response.ok === true, 'plan-B prompt inbound accepted')
 lines = await historyLines()
 check(!lines.some(line => line.includes('【群里最近的原文】')),
   'plan-B prompt itself is not remembered', JSON.stringify(lines.slice(-2)))
+check(!lastPromptText().includes('此前的群聊消息（仅作上下文）：') && !lastPromptText().includes('群友F'),
+  'consumed group chatter is cleared and not replayed on the following prompt', lastPromptText().slice(-500))
 
 for (const { dispose } of disposers.reverse()) if (typeof dispose === 'function') dispose()
 await delay(50)

@@ -183,6 +183,10 @@ async def main():
     print(("ok   " if ok else "FAIL ") + "没说过话时提示词说「还没说过」")
     if not ok:
         failures += 1
+    ok = "表情会由机器人" not in first_prompt and "sticker: 名字" not in first_prompt
+    print(("ok   " if ok else "FAIL ") + "群聊提示词不附带表情用法广告（自动配表情仍由机器人执行）")
+    if not ok:
+        failures += 1
 
     await bot.on_group_message_create(msg("闲聊第5句"))
     await asyncio.sleep(0.3)

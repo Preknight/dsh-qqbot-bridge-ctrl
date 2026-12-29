@@ -3323,10 +3323,7 @@ class DSHBot(Client):
             if entries and not rendered_history:
                 rendered_history = _entries_text(entries).split(chr(10))
         text = _render_image_text(text)
-        # 表情由机器人按语义自动配；群聊的引导暂留到后续统一设计，单聊保持原文直达。
-        stickers = self.sticker_names()
-        if conv_key.startswith("group:") and stickers and text.strip():
-            text = text + "\n（表情会由机器人按语境自己补一张；确实要指定就单独一行写 [[sticker: 名字]]）"
+        # 回复风格和工具用法由 DSH 负责；自动配表情由机器人自己完成，不往模型输入里塞广告。
         if chat and text.strip():
             # 长度与"别复述过程"由插件侧的群聊指令负责，这里只补一条不重复的话
             text = "【闲聊模式】不要调用工具。" + chr(10) + text
