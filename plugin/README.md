@@ -104,6 +104,7 @@ DSH 启动时插件还会自动检查一键安装副本：版本低于当前插�
 | `GET /pull?since=<seq>&wait=<ms>` | — | `{ok, cursor, events: [{type: reply\|approval\|notice, ...}]}` |
 | `POST /approval` | `{approvalId, decision: allow\|reject\|cancel}` | `{ok, approvalId, decision}` |
 | `POST /reset` | `{convKey}` | `{ok, convKey}`（下次消息开新 Session） |
+| `POST /last-reply` | `{convKey}` | `{ok, sessionId, texts, eventCount}`；从 DSH `sessionQuery.readSession()` 读取当前绑定会话最近最多 8 条助手正文候选，供机器人 `/上次回复` 过滤展示 |
 | `POST /stop` | `{convKey}` | `{ok, sessionId, stopped, wasRunning, keptQueued}`（仅主人由 bot 侧校验；会话未加载或宿主不支持 `cancel` 时返回 `ok:false`） |
 | `GET /session-status?convKey=...` | — | `{ok, sessionId, title, cwd, model, reasoningEffort, permission, running}` 只读快照 |
 

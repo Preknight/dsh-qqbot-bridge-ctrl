@@ -222,6 +222,10 @@ class BridgeClient:
         """Ask DSH to cancel the active turn of this conversation's bound session."""
         return await self._request("POST", "/stop", payload={"convKey": conv_key})
 
+    async def last_reply(self, conv_key: str) -> Dict[str, Any]:
+        """Read recent assistant texts from DSH's durable Session history."""
+        return await self._request("POST", "/last-reply", payload={"convKey": conv_key})
+
 
 def normalize_image(data: bytes, *, max_side: int = 1280, budget: int = 400_000) -> Optional[Tuple[bytes, str]]:
     """Re-encode any decodable image into a clean PNG/JPEG for DSH.

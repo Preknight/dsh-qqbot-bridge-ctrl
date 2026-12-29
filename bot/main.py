@@ -96,6 +96,7 @@ USAGE_COMMANDS = {"/花费", "/用量", "/token", "/usage", "/cost", "花费", "
 MENU_COMMANDS = {"/菜单", "/面板", "/menu", "菜单"}
 RECALL_COMMANDS = {"/撤回", "/recall", "撤回"}
 POOL_COMMANDS = {"/消息池", "/池", "/pool", "消息池"}
+LAST_REPLY_COMMANDS = {"/上次回复", "上次回复"}
 URGENT_EVENTS = {"approval", "notice"}
 # Commands that touch the host machine, cost accounting, or a Session binding:
 # non-owners may not run them (checked inside handle_extra_command).
@@ -103,7 +104,7 @@ OWNER_ONLY_COMMANDS = (
     SHOT_COMMANDS | WINDOW_COMMANDS | USAGE_COMMANDS | SESSION_COMMANDS
     | SWITCH_COMMANDS | WORKSPACE_COMMANDS | BACK_COMMANDS | STATE_COMMANDS | LINK_COMMANDS | POOL_COMMANDS
     | MODEL_COMMANDS | REASONING_COMMANDS | PERMISSION_COMMANDS
-    | STOP_COMMANDS | PAGE_COMMANDS
+    | STOP_COMMANDS | PAGE_COMMANDS | LAST_REPLY_COMMANDS
 )
 # 这些是本机桥接自己的指令，必须直接交给 handle_extra_command，
 # 不能先投给 DSH 的命令运行时（否则带参数的 /会话 2、/切换 2 会被当成未知斜杠命令）。
@@ -115,6 +116,7 @@ BRIDGE_NATIVE_HEADS = {"/pr", "/指令", "/commands"} | {
         WORKSPACE_COMMANDS, GROUP_COMMANDS, BACK_COMMANDS, USAGE_COMMANDS,
         MENU_COMMANDS, RECALL_COMMANDS, POOL_COMMANDS, MODEL_COMMANDS,
         REASONING_COMMANDS, PERMISSION_COMMANDS, STOP_COMMANDS, PAGE_COMMANDS,
+        LAST_REPLY_COMMANDS,
     )
     for item in group
     if item.startswith("/")
@@ -725,6 +727,7 @@ COMMAND_SPECS: Tuple[Tuple[str, Tuple[str, ...], str, bool], ...] = (
     ("截图", ("/截图", "/screenshot", "/shot", "截图"), "截本机窗口发给你", True),
     ("窗口", ("/窗口", "/windows", "窗口"), "列出可截图窗口", True),
     ("消息池", ("/消息池", "/池", "/pool", "消息池"), "最近 10 分钟收发", True),
+    ("上次回复", ("/上次回复",), "重看当前会话最近一条完整回复", True),
     ("撤回", ("/撤回", "/recall", "撤回"), "撤回我发的或指定那条", False),
     ("链接", ("/链接", "/邀请", "/invite", "邀请链接"), "取 DSH 邀请链接", True),
     ("绑定", ("/绑定", "/绑定主人", "绑定主人"), "把自己绑成本会话主人", False),
@@ -1692,6 +1695,23 @@ class DSHBot(Client):
             bots[group_openid] = member
         return state
 
+    async def last_reply_text(self, conv_key: str) -> str:
+        """Return the newest visible assistant reply from the bound Session's durable log."""
+        try:
+            result = await self.bridge.last_reply(conv_key)
+        except BridgeError as error:
+            return f"读取上次回复失败：{error}"
+        if not isinstance(result, dict) or not result.get("ok"):
+            detail = result.get("error") if isinstance(result, dict) else ""
+            return f"读取上次回复失败：{detail or '桥接未返回结果'}"
+        candidates = result.get("texts")
+        if isinstance(candidates, list):
+            for raw in candidates:
+                visible = clean_marks(str(raw or "")).strip()
+                if visible:
+                    return visible
+        return "当前会话还没有可显示的助手回复。"
+
     async def status_text(self, conv_key: str) -> str:
         """已归档桥接版式的控制目标状态：工作区、模型、思考、权限、运行与上下文。"""
         try:
@@ -2155,6 +2175,9 @@ class DSHBot(Client):
             return True
         if lowered in STATE_COMMANDS:
             await self.send_text(conv_key, await self.status_text(conv_key))
+            return True
+        if lowered in LAST_REPLY_COMMANDS:
+            await self.send_text(conv_key, await self.last_reply_text(conv_key))
             return True
         if lowered in LINK_COMMANDS:
             await self.send_text(conv_key, f"机器人邀请链接：{await self.share_link()}")

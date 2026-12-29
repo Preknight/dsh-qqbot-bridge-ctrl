@@ -13,6 +13,17 @@
 
 ---
 
+## [0.11.0] - 2026-12-29
+
+### 新增
+
+- **`/上次回复`**：私聊主人可重看当前绑定会话最近一条可见的完整助手回复；群聊只允许原主人，普通群友无权读取。数据直接来自 DSH `sessionQuery.readSession()` 的持久会话日志，不依赖 QQ 发送记录，因此不受 10 分钟消息池寿命、普通消息 28 字摘要或分段影响。插件按新到旧返回最近最多 8 条助手正文候选，机器人跳过推理-only 消息、`NO_REPLY`、`join` 等协议控制内容后展示最新可见回复；无绑定、无可见回复、宿主服务不可用均返回明确中文提示。
+
+### 桥接
+
+- 回环接口新增 `POST /last-reply`（请求 `{convKey}`，需要 `x-bridge-token`），响应 `{ok, sessionId, texts, eventCount}`。
+- Node 回归新增 `plugin/test/last-reply.test.mjs`，Python 回归新增 `bot/test_last_reply.py`；全量 Node 22 组、Python 37 组测试通过。
+
 ## [0.10.4] - 2026-12-29
 
 ### 修复

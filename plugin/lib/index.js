@@ -1327,6 +1327,36 @@ export function apply(ctx, rawConfig) {
       pendingApprovals: [...approvals.keys()],
       cursor: bridge.cursor,
     }),
+    /** Latest durable assistant texts of this chat's bound Session, read from DSH's own SessionQuery. */
+    'last-reply': async (body) => {
+      await ready
+      const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
+      if (convKey === '') return { ok: false, error: 'convKey required' }
+      const sessionId = store.sessionOf(convKey)
+      if (sessionId === undefined || sessionId === '') {
+        return { ok: false, error: '当前还没有绑定 DSH 会话，先发一条消息。' }
+      }
+      let query
+      try { query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined } catch (error) { query = undefined }
+      if (query === undefined || typeof query.readSession !== 'function') {
+        return { ok: false, error: '当前 DSH 不提供会话历史读取服务（需要 SessionQuery）。' }
+      }
+      let snapshot
+      try {
+        snapshot = await query.readSession(sessionId)
+      } catch (error) {
+        return { ok: false, error: `读取会话历史失败：${error instanceof Error ? error.message : String(error)}` }
+      }
+      const events = Array.isArray(snapshot?.events) ? snapshot.events : []
+      const texts = []
+      for (let index = events.length - 1; index >= 0 && texts.length < 8; index -= 1) {
+        const event = events[index]
+        if (event?.type !== 'assistant/message') continue
+        const text = textOf(event?.data?.message).trim()
+        if (text !== '') texts.push(text)
+      }
+      return { ok: true, sessionId, texts, eventCount: events.length }
+    },
     reset: async (body) => {
       const convKey = typeof body?.convKey === 'string' ? body.convKey : ''
       if (convKey === '') return { ok: false, error: 'convKey required' }
