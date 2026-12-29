@@ -13,6 +13,39 @@
 
 ---
 
+## [0.9.1] - 2026-12-29
+
+### 修复
+
+- **QQ 过程正文不再只停在 GUI**：插件收到每个 `assistant/message` 都会发带分段号的 final stream，但旧 bot 在私聊 `stream_enabled=false`（默认）和群聊（平台不支持流式）两种情况下直接丢弃 final stream，过程正文要等 `turn/end` 才随合并回复出现，用户会误以为没发出去。现在这两种情况逐段作为普通 QQ 消息转发；私聊开启平台流式时仍走原来的单气泡实时更新。
+- 普通转发与流式共用分段幂等：完整分段 `<turnId>#<n>` 与基准回合 `<turnId>` 分别记账，重复 final 不重发，回合末 durable reply 继续兜底且不会整段重发；`[[join:N]]`、`[NO_REPLY]` 等整轮判定标记仍由 durable reply 统一裁决，不提前泄露；sticker / 文件标记仍按原逻辑处理。
+
+### 测试
+
+- `bot/test_streaming.py` 新增非流式私聊与群聊过程正文转发用例（逐段直发、分段不串联、final 幂等、回合末不重复、无分段时 durable reply 照常送达、判定标记不泄漏）。
+- 重跑 bot 全部 Python 测试、插件全部 Node 测试与严格流式状态机测试。
+
+## [0.9.0] - 2026-12-29
+
+### 新增
+
+- **QQ 端模型、思考档位与权限切换（仅主人）**：
+  - `/模型`（`/model`）读取宿主实时模型目录，区分当前会话实际模型、通道/配置自动路由与目录默认模型；`/模型 <编号|名称|完整 id>` 调 `sessionController.selectModel`，只改当前这段 QQ 对话绑定的 Session，并采用模型自己声明的默认思考档位。`/模型 自动` 取消手动覆盖、恢复通道路由；`/模型 默认` 选目录默认模型。
+  - `/思考`（`/thinking`、`/think`、`/reasoning`）只列当前模型声明支持的档位；支持编号、名称、id 与中文别名（低/中/高/极高等，仅在该模型真有对应档位时生效），`/思考 默认` 显式选模型默认档位。没有思考选项的模型明确报错，不伪造档位。
+  - `/权限`（`/permission`、`/perm`、`/pr`）用中文显示 DSH 实时权限预设与当前值；`/权限 <编号|名称>` 通过 DSH 0.3 的 `permissionPresets.setPreset({ sessionId, preset })` 切换当前会话，兼容旧 `set(session, preset)`，不绕过审批或扩大权限。
+- 手动模型/思考档位按 Session 持久化到 `state.json` 的可选 `modelOverrides`；发送消息时优先生效，切回该会话仍保留。设置页修改群聊/私聊模型路由时清空手动覆盖，下一条消息应用新路由；`/模型 自动` 也交还通道路由。
+- 新增回环路由 `/model`、`/reasoning`、`/permission` 与 bot HTTP 客户端方法。
+
+### 修复
+
+- **QQ 端权限指令适配 DSH 0.3**：旧实现调用不存在的 `permissionPresets.set(session, name)`，现改为 0.3 的 `setPreset({ sessionId, preset })` 并读取 `currentValue`；`/pr` 从两套重复分支收敛到统一中文处理，仍仅主人可用。
+- 设置页保存一个通道的路由时不再把另一端未设置的 `''` 写成显式值；模型目录离线或未知模型保留原选择并给出可恢复错误。
+
+### 测试
+
+- 新增 `plugin/test/model-permission-commands.test.mjs`：真实插件装配 + 本地 HTTP，覆盖模型列表/切换/歧义拒绝/默认/自动、手工覆盖下一条消息仍生效、模型无思考档位、档位切换与默认、路由变更清覆盖、权限只走 0.3 `setPreset` 路径。
+- 新增 `bot/test_model_permission_commands.py`：覆盖三组指令的中文回执、候选/错误提示、编号与默认/自动关键字以及非主人拒绝。
+
 ## [0.8.2] - 2026-12-29
 
 ### 新增

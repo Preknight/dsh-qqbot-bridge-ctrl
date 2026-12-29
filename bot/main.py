@@ -81,6 +81,9 @@ WINDOW_COMMANDS = {"/窗口", "/windows", "窗口"}
 SESSION_COMMANDS = {"/会话", "/sessions", "会话", "/当前会话"}
 SWITCH_COMMANDS = {"/切会话", "/switch", "切会话"}
 WORKSPACE_COMMANDS = {"/切换", "/工作区", "/workspace", "/ws", "切换工作区"}
+MODEL_COMMANDS = {"/模型", "/model", "模型"}
+REASONING_COMMANDS = {"/思考", "/thinking", "/think", "/reasoning", "思考"}
+PERMISSION_COMMANDS = {"/权限", "/permission", "/perm", "/pr", "权限"}
 BACK_COMMANDS = {"/切回", "/返回", "/back", "切回"}
 GROUP_COMMANDS = {"/分组"}
 USAGE_COMMANDS = {"/花费", "/用量", "/token", "/usage", "/cost", "花费", "用量"}
@@ -94,6 +97,7 @@ URGENT_EVENTS = {"approval", "notice"}
 OWNER_ONLY_COMMANDS = (
     SHOT_COMMANDS | WINDOW_COMMANDS | USAGE_COMMANDS | SESSION_COMMANDS
     | SWITCH_COMMANDS | WORKSPACE_COMMANDS | BACK_COMMANDS | STATE_COMMANDS | LINK_COMMANDS | POOL_COMMANDS
+    | MODEL_COMMANDS | REASONING_COMMANDS | PERMISSION_COMMANDS
 )
 # 这些是本机桥接自己的指令，必须直接交给 handle_extra_command，
 # 不能先投给 DSH 的命令运行时（否则带参数的 /会话 2、/切换 2 会被当成未知斜杠命令）。
@@ -103,7 +107,8 @@ BRIDGE_NATIVE_HEADS = {"/pr", "/指令", "/commands"} | {
         RESET_COMMANDS, HELP_COMMANDS, BIND_COMMANDS, STATE_COMMANDS, LINK_COMMANDS,
         SHOT_COMMANDS, WINDOW_COMMANDS, SESSION_COMMANDS, SWITCH_COMMANDS,
         WORKSPACE_COMMANDS, GROUP_COMMANDS, BACK_COMMANDS, USAGE_COMMANDS,
-        MENU_COMMANDS, RECALL_COMMANDS, POOL_COMMANDS,
+        MENU_COMMANDS, RECALL_COMMANDS, POOL_COMMANDS, MODEL_COMMANDS,
+        REASONING_COMMANDS, PERMISSION_COMMANDS,
     )
     for item in group
     if item.startswith("/")
@@ -617,6 +622,9 @@ COMMAND_SPECS: Tuple[Tuple[str, Tuple[str, ...], str, bool], ...] = (
     ("绑定", ("/绑定", "/绑定主人", "绑定主人"), "把自己绑成本会话主人", False),
     ("分组", ("/分组",), "按自动分组设置迁移/重绑到独立目录", True),
     ("指令", ("/指令", "/commands"), "DSH 侧指令列表", False),
+    ("模型", ("/模型", "/model"), "查看或切换当前会话的模型", True),
+    ("思考", ("/思考", "/thinking", "/think"), "查看或切换模型的思考档位", True),
+    ("权限", ("/权限", "/permission", "/pr"), "查看或切换当前会话的权限", True),
 )
 
 
@@ -1736,6 +1744,161 @@ class DSHBot(Client):
         lines.append("想接旧会话：选好工作区后发 `/会话`，再用 `/会话 <序号|标题>` 切过去。")
         return "\n".join(lines)
 
+    async def model_text(self, conv_key: str, query: str = "") -> str:
+        """模型目录、当前会话模型与切换回执都来自宿主实时状态。"""
+        try:
+            data = await self.bridge.model(conv_key, query)
+        except BridgeError as error:
+            return f"模型操作失败：{error}"
+        if not data.get("ok"):
+            lines = [f"模型操作失败：{data.get('error') or '未知错误'}"]
+            candidates = data.get("candidates") or []
+            if candidates:
+                lines.append("")
+                for position, row in enumerate(candidates[:12], 1):
+                    lines.append(f"{row.get('index', position)}. {row.get('name') or row.get('id')}（`{row.get('provider')}/{row.get('id')}`）")
+            else:
+                lines.append("发 `/模型` 查看可选编号和名称。")
+            return "\n".join(lines)
+        current = data.get("current") or {}
+        current_ref = f"`{current.get('provider')}/{current.get('model')}`" if current else "未读取到"
+        current_effort = str(current.get("reasoningEffort") or "模型默认")
+        kind = data.get("kind")
+        if kind == "switched":
+            model = data.get("model") or {}
+            return (
+                f"已切换模型：**{model.get('name') or model.get('id')}** {current_ref}\n"
+                f"思考档位：{current_effort}（新模型默认档位）\n"
+                "只影响当前会话，从下一条消息起生效。继续调整发 `/思考`。"
+            )
+        if kind == "unchanged":
+            return f"当前已经是这个模型：{current_ref}（思考 {current_effort}）。\n按本会话手动选择保存；换思考档位发 `/思考`。"
+        if kind == "reset":
+            source = "通道/配置路由" if data.get("auto") else "模型目录默认"
+            return (
+                f"已取消本会话的手动模型选择，恢复自动路由。\n"
+                f"当前：{current_ref} · 思考 {current_effort}\n"
+                f"自动来源：{source}（之后套用设置页路由）。"
+            )
+        lines = ["**当前模型**"]
+        if current:
+            lines.append(f"{current_ref} · 思考 {current_effort}")
+            lines.append("来源：本会话手动选择" if data.get("override") else "来源：DSH 当前会话状态")
+        else:
+            lines.append("还没读到会话模型（未绑定或会话未加载）。")
+            if data.get("currentError"):
+                lines.append(f"原因：{data.get('currentError')}")
+        auto = data.get("auto") or {}
+        if auto and not data.get("override"):
+            lines.append(f"通道路由：`{auto.get('provider')}/{auto.get('model')}` · 思考 {auto.get('reasoningEffort') or '默认'}")
+        groups = data.get("groups") or []
+        shown = 0
+        total = sum(len(group.get("models") or []) for group in groups)
+        if groups:
+            lines.append("")
+            lines.append("**可用模型（来自 DSH 实时目录）**")
+        for group in groups:
+            lines.append(f"【{group.get('name') or group.get('id')}】`{group.get('id')}`")
+            for model in group.get("models") or []:
+                if shown >= 60:
+                    break
+                mark = ""
+                if current and group.get("id") == current.get("provider") and model.get("id") == current.get("model"):
+                    mark = "　← 当前"
+                label = str(model.get("name") or model.get("id"))
+                model_id = str(model.get("id") or "")
+                suffix = f" `{model_id}`" if model_id and model_id != label else ""
+                lines.append(f"{model.get('index')}. {label}{suffix}{mark}")
+                shown += 1
+        if total > shown:
+            lines.append(f"… 还有 {total - shown} 个；可用 /模型 <列表外完整 id>。")
+        if groups:
+            lines.append("")
+            lines.append("切换：`/模型 <编号|名称|provider/model>`；`/模型 默认` 选目录默认；`/模型 自动` 恢复通道路由。")
+        return "\n".join(lines)
+
+    async def reasoning_text(self, conv_key: str, query: str = "") -> str:
+        """列出/切换当前模型真实支持的思考档位，永远不猜模型能力。"""
+        try:
+            data = await self.bridge.reasoning(conv_key, query)
+        except BridgeError as error:
+            return f"思考档位操作失败：{error}"
+        model = data.get("model") or {}
+        model_ref = f"{model.get('name') or model.get('id') or '当前模型'}（`{model.get('provider')}/{model.get('id')}`）" if model else ""
+        efforts = data.get("efforts") or []
+        if not data.get("ok"):
+            lines = [f"思考档位操作失败：{data.get('error') or '未知错误'}"]
+            if model_ref:
+                lines.append(f"模型：{model_ref}")
+            candidates = data.get("candidates") or []
+            if candidates:
+                lines.append("候选：" + "、".join(f"{item.get('name')}（{item.get('id')}）" for item in candidates))
+            elif efforts:
+                lines.append("可用档位：" + "、".join(f"{item.get('name')}（{item.get('id')}）" for item in efforts))
+            return "\n".join(lines)
+        current = data.get("current") or {}
+        effort_id = str(current.get("reasoningEffort") or "")
+        default_id = str(data.get("defaultEffort") or "")
+        def effort_label(identifier: str) -> str:
+            for item in efforts:
+                if str(item.get("id")) == identifier:
+                    return str(item.get("name") or identifier)
+            return identifier or "模型默认"
+        if data.get("kind") == "switched":
+            active = str(data.get("effortName") or effort_label(effort_id))
+            return (
+                f"已切换思考档位：**{active}**" + (f"（`{effort_id}`）" if effort_id else "（模型默认，未指定）") + "\n"
+                f"模型：{model_ref}\n只影响当前会话，从下一条消息起生效。"
+            )
+        lines = ["**当前思考档位**", f"{effort_label(effort_id)}" + (f"（`{effort_id}`）" if effort_id else "（未显式指定）")]
+        if model_ref:
+            lines.append(f"模型：{model_ref}")
+        lines.append("")
+        lines.append("**该模型支持的档位**")
+        for index, item in enumerate(efforts, 1):
+            marks: List[str] = []
+            if str(item.get("id")) == effort_id:
+                marks.append("当前")
+            if str(item.get("id")) == default_id:
+                marks.append("默认")
+            suffix = ("　← " + " · ".join(marks)) if marks else ""
+            lines.append(f"{index}. **{item.get('name') or item.get('id')}** `{item.get('id')}`{suffix}")
+        lines.append("")
+        lines.append("切换：`/思考 <编号|名称|id>`；`/思考 默认` 回模型默认档位。档位是否生效由 DSH 决定。")
+        return "\n".join(lines)
+
+    async def permission_text(self, conv_key: str, query: str = "") -> str:
+        """权限读取/切换统一走官方 permissionPresets；列表和回执用中文。"""
+        labels = {"read-only": "只读", "workspace-write": "工作区可写", "danger-full-access": "完全访问"}
+        def label(name: str) -> str:
+            return labels.get(name, name)
+        try:
+            data = await self.bridge.permission(conv_key, query or None)
+        except BridgeError as error:
+            return f"权限操作失败：{error}"
+        names = [str(name) for name in (data.get("names") or [])]
+        if not data.get("ok"):
+            lines = [f"权限操作失败：{data.get('error') or data.get('note') or '未知错误'}"]
+            if names:
+                lines.append("可选：" + "、".join(f"{label(name)}（{name}）" for name in names))
+            return "\n".join(lines)
+        current = str(data.get("current") or "")
+        if query.strip():
+            return f"已切换权限：**{label(current)}**（`{current}`）\n只影响当前会话；按 DSH 的权限提示与授权规则执行。"
+        default = str(data.get("defaultPreset") or "")
+        lines = ["**当前权限**", f"**{label(current)}**（`{current}`）" if current else "未知（会话未加载）", "", "**可选档位（DSH 实时）**"]
+        for index, name in enumerate(names, 1):
+            marks: List[str] = []
+            if name == current:
+                marks.append("当前")
+            if name == default:
+                marks.append("默认")
+            suffix = ("　← " + " · ".join(marks)) if marks else ""
+            lines.append(f"{index}. **{label(name)}** `{name}`{suffix}")
+        lines.append("")
+        lines.append("切换：`/权限 <编号|名称>`（也认 `/pr`）。只影响当前会话，不会绕过 DSH 的授权确认。")
+        return "\n".join(lines)
+
     async def handle_extra_command(self, conv_key: str, text: str, lowered: str, *, is_owner: bool = False) -> bool:
         """Shared /状态 /链接 /窗口 /撤回 handling; True when the message was a command."""
         head = lowered.split(" ", 1)[0]
@@ -1768,6 +1931,21 @@ class DSHBot(Client):
             parts = text.split(maxsplit=1)
             scope = parts[1].strip().lower() if len(parts) > 1 else ""
             await self.send_text(conv_key, await self.usage_text(conv_key, scope))
+            return True
+        if head in MODEL_COMMANDS:
+            parts = text.split(maxsplit=1)
+            query = parts[1].strip() if len(parts) > 1 else ""
+            await self.send_text(conv_key, await self.model_text(conv_key, query))
+            return True
+        if head in REASONING_COMMANDS:
+            parts = text.split(maxsplit=1)
+            query = parts[1].strip() if len(parts) > 1 else ""
+            await self.send_text(conv_key, await self.reasoning_text(conv_key, query))
+            return True
+        if head in PERMISSION_COMMANDS:
+            parts = text.split(maxsplit=1)
+            query = parts[1].strip() if len(parts) > 1 else ""
+            await self.send_text(conv_key, await self.permission_text(conv_key, query))
             return True
         if head in WORKSPACE_COMMANDS:
             parts = text.split(maxsplit=1)
@@ -3771,7 +3949,9 @@ class DSHBot(Client):
         if state.get("turn_id"):
             # 分段 id 形如 <turnId>#<n>：按基准 turnId 记账，
             # 这样 turn/end 的耐久回复会被判定为"已经流式送出"而不再重发。
-            base_turn = str(state["turn_id"]).split("#", 1)[0]
+            full_turn = str(state["turn_id"])
+            base_turn = full_turn.split("#", 1)[0]
+            self._streamed_turns[full_turn] = time.time()
             self._streamed_turns[base_turn] = time.time()
             if len(self._streamed_turns) > 50:
                 for stale in sorted(self._streamed_turns, key=self._streamed_turns.get)[:10]:
@@ -3790,6 +3970,45 @@ class DSHBot(Client):
             return True
         return await self._stream_post(target, state, True)
 
+    async def _deliver_plain_segment(self, event: Dict[str, Any], conv_key: str) -> None:
+        """把插件封口的一段 assistant 正文立即作为普通 QQ 消息转发。
+
+        群聊没有平台流式；私聊的 ``stream_enabled`` 默认也是关。过去这两种情况
+        直接把 final stream 丢掉，过程正文要等 turn/end 才随合并的 durable reply
+        出现，用户会以为发送失败。插件在每个 assistant/message 都发了 final
+        stream（带 ``<turnId>#<段号>``），因此这里逐段直发，并记下该回合已送达，
+        让 turn/end 的合并 reply 只承担兜底，不再重复整段发送。
+        """
+        raw = str(event.get("text") or "")
+        if not raw.strip():
+            return
+        turn_id = str(event.get("turnId") or "")
+        if turn_id and turn_id in self._streamed_turns:
+            log.info("duplicate final stream segment for turn %s ignored", turn_id)
+            return
+        # [[join:N]] / [NO_REPLY] 是整轮判定标记，必须留给 durable reply 统一裁决，
+        # 不能提前把带标记的正文发出去或误判为已回复。
+        if JOIN_MARK_RE.search(raw) or JOIN_LEAK_LINE_RE.search(raw) or NO_REPLY_MARK in raw:
+            return
+        had_media = bool(SEND_FILE_MARK.search(raw) or STICKER_MARK.search(raw))
+        if had_media:
+            self._spawn_files(conv_key, raw)
+        text = clean_marks(raw).strip()
+        if not text and not had_media:
+            return
+        if text:
+            suggestions = normalize_suggestions(event.get("suggest")) or None
+            if suggestions:
+                await self.send_text(conv_key, text, suggest=suggestions)
+            else:
+                await self.send_text(conv_key, text)
+        # 只有真正送出了一段（文字或媒体标记）才抑制回合末的耐久回复。
+        self._mark_streamed(conv_key, {"turn_id": turn_id})
+        log.info(
+            "plain segment delivered (%d chars, media=%s) for turn %s in %s",
+            len(text), had_media, turn_id or "-", conv_key,
+        )
+
     async def _handle_stream(self, event: Dict[str, Any]) -> None:
         """Progressive C2C delivery with a strict one-open-stream contract.
 
@@ -3801,13 +4020,16 @@ class DSHBot(Client):
         """
         conv_key = str(event.get("convKey") or "")
         target = self.targets.get(conv_key) or self._target_from_key(conv_key)
-        if target is None or target.kind != "c2c":
-            return
-        if not self.rt_bool("stream_enabled", False):
+        if target is None:
             return
         final = bool(event.get("final"))
         delta = str(event.get("text") or "")
         turn_id = str(event.get("turnId") or "")
+        # 流式不是"能不能持续看到正文"的前提：群聊和非流式私聊都逐段普通转发。
+        if target.kind != "c2c" or not self.rt_bool("stream_enabled", False):
+            if final:
+                await self._deliver_plain_segment(event, conv_key)
+            return
         if final and turn_id and turn_id in self._streamed_turns:
             # 同一回合的收尾事件重投：这条回答已经流式送出去了，别再开一个新气泡
             log.info("duplicate final stream event for turn %s ignored", turn_id)
@@ -3819,9 +4041,8 @@ class DSHBot(Client):
         lock = self._stream_locks.setdefault(conv_key, asyncio.Lock())
         async with lock:
             if self._stream_degraded(conv_key):
-                if final and delta.strip():
-                    await self.send_text(conv_key, clean_marks(delta).strip())
-                    self._spawn_files(conv_key, delta)
+                if final:
+                    await self._deliver_plain_segment(event, conv_key)
                 return
             state = self._streams.get(conv_key)
             if state is None:
@@ -4699,36 +4920,6 @@ class DSHBot(Client):
                 result = {}
             if result.get("ok") and result.get("handled"):
                 return
-        if lowered == "/pr" or lowered.startswith("/pr "):
-            if not is_owner:
-                await self.send_text(conv_key, "这条指令只有主人能用。")
-                return
-            preset = text[3:].strip()
-            try:
-                result = await self.bridge.permission(conv_key, preset or None)
-            except BridgeError as error:
-                await self.send_text(conv_key, "权限查询失败：" + str(error))
-                return
-            names = result.get("names") or []
-            if preset:
-                if result.get("ok"):
-                    await self.send_text(conv_key, "已切换权限：" + preset + "（以 DSH 的提示为准）")
-                else:
-                    await self.send_text(conv_key, "切换失败：" + str(result.get("error")) + "；可用：" + ", ".join(names))
-                return
-            if not names:
-                await self.send_text(conv_key, str(result.get("note") or result.get("error") or "权限预设不可用"))
-                return
-            current = str(result.get("current") or "")
-            lines = ["当前权限：" + (current or "未知（会话未加载）")]
-            lines.append("")
-            lines.append("可选预设（实时，来自 DSH）：")
-            for name in names:
-                lines.append("- " + name + ("（默认）" if name == result.get("current") else ""))
-            lines.append("")
-            lines.append("切换：/pr <名字>（转发官方 /permission，不扩大权限）")
-            await self.send_text(conv_key, chr(10).join(lines))
-            return
         if await self.handle_extra_command(conv_key, text, lowered, is_owner=is_owner):
             return
 
@@ -4949,33 +5140,6 @@ class DSHBot(Client):
                 result = {}
             if result.get("ok") and result.get("handled"):
                 return
-        if lowered == "/pr" or lowered.startswith("/pr "):
-            preset = text[3:].strip()
-            try:
-                result = await self.bridge.permission(conv_key, preset or None)
-            except BridgeError as error:
-                await self.send_text(conv_key, "权限查询失败：" + str(error))
-                return
-            names = result.get("names") or []
-            if preset:
-                if result.get("ok"):
-                    await self.send_text(conv_key, "已切换权限：" + preset + "（以 DSH 的提示为准）")
-                else:
-                    await self.send_text(conv_key, "切换失败：" + str(result.get("error")) + "；可用：" + ", ".join(names))
-                return
-            if not names:
-                await self.send_text(conv_key, str(result.get("note") or result.get("error") or "权限预设不可用"))
-                return
-            current = str(result.get("current") or "")
-            lines = ["当前权限：" + (current or "未知（会话未加载）")]
-            lines.append("")
-            lines.append("可选预设（实时，来自 DSH）：")
-            for name in names:
-                lines.append("- " + name + ("（默认）" if name == result.get("current") else ""))
-            lines.append("")
-            lines.append("切换：/pr <名字>（转发官方 /permission，不扩大权限）")
-            await self.send_text(conv_key, chr(10).join(lines))
-            return
         if await self.handle_extra_command(conv_key, text, lowered, is_owner=is_owner):
             return
 

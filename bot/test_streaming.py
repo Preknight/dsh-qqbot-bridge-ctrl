@@ -10,10 +10,13 @@ from main import DSHBot, load_config
 class _RT:
     """Runtime-config stub: streaming on, everything else default."""
 
+    def __init__(self, stream_enabled=True):
+        self.stream_enabled = stream_enabled
+
     def get_bool(self, key, default=True):
         if key == "group_at_only":
             return False
-        return True if key == "stream_enabled" else default
+        return self.stream_enabled if key == "stream_enabled" else default
 
     def get_int(self, key, default=0):
         return default
@@ -35,6 +38,10 @@ class StubAPI:
     async def post_c2c_message(self, **kw):
         self.streams.append({'plain': True, **kw})
         return {'id': 'p1'}
+
+    async def post_group_message(self, **kw):
+        self.streams.append({'plain': True, 'group': True, **kw})
+        return {'id': 'g1'}
 
     async def post_c2c_stream_message(self, openid, **fields):
         if self.fail:
@@ -130,8 +137,9 @@ async def main():
     bot = make_bot()
     bot._register("group:CCE96DDF6F462E1010E5721BBA1B6CBB", "group", "CCE96DDF6F462E1010E5721BBA1B6CBB", None)
     await bot._handle_stream({"convKey": "group:CCE96DDF6F462E1010E5721BBA1B6CBB", "text": "群聊不走流式", "final": True})
-    ok5 = not bot.api.streams
-    print(("ok   " if ok5 else "FAIL ") + "群聊不发流式（平台不支持）")
+    ok5 = (not [c for c in bot.api.streams if not c.get('plain')]
+           and any(c.get('plain') and "群聊不走流式" in str(c) for c in bot.api.streams))
+    print(("ok   " if ok5 else "FAIL ") + "群聊不发流式，过程正文改走普通消息")
     failures += 0 if ok5 else 1
 
     # --- 段落边界闭合：一段说完立刻封口，后面的正文另起一条 ---
@@ -217,6 +225,66 @@ async def main():
     ok_s1 = not bot.api.streams and conv not in bot._streams
     print(("ok   " if ok_s1 else "FAIL ") + "只有标记（不说话）时不发任何气泡")
     failures += 0 if ok_s1 else 1
+
+    # --- 非流式私聊：每个 assistant 分段立即作为普通消息转发，不等 turn/end ---
+    bot = make_bot()
+    bot.rt = _RT(stream_enabled=False)
+    conv = target(bot)
+    await bot._handle_stream({"convKey": conv, "turnId": "F#0", "text": "先查", "final": False})
+    ok_f1 = not bot.api.streams
+    print(("ok   " if ok_f1 else "FAIL ") + "非流式私聊：中间增量不单独刷屏")
+    failures += 0 if ok_f1 else 1
+
+    await bot._handle_stream({"convKey": conv, "turnId": "F#0", "text": "我先查一下资料。", "final": True})
+    plain = [c for c in bot.api.streams if c.get('plain')]
+    ok_f2 = len(plain) == 1 and "我先查一下资料。" in str(plain[0])
+    print(("ok   " if ok_f2 else "FAIL ") + "非流式私聊：第一段过程正文立即作为普通消息送达")
+    failures += 0 if ok_f2 else 1
+
+    await bot._handle_stream({"convKey": conv, "turnId": "F#1", "text": "结果是 42。", "final": True})
+    plain = [c for c in bot.api.streams if c.get('plain')]
+    ok_f3 = (len(plain) == 2 and "我先查一下资料。" not in str(plain[1])
+             and "结果是 42。" in str(plain[1]))
+    print(("ok   " if ok_f3 else "FAIL ") + "非流式私聊：后续段另发一条，不合并、不重复")
+    failures += 0 if ok_f3 else 1
+
+    await bot._handle_stream({"convKey": conv, "turnId": "F#0", "text": "我先查一下资料。", "final": True})
+    ok_f4 = len([c for c in bot.api.streams if c.get('plain')]) == 2
+    print(("ok   " if ok_f4 else "FAIL ") + "非流式私聊：同一段重复 final 不重发")
+    failures += 0 if ok_f4 else 1
+
+    await bot._handle_event({"type": "reply", "convKey": conv, "turnId": "F",
+                             "text": "我先查一下资料。" + chr(10) * 2 + "结果是 42。", "tools": []})
+    plain = [c for c in bot.api.streams if c.get('plain')]
+    ok_f5 = len(plain) == 2
+    print(("ok   " if ok_f5 else "FAIL ") + "非流式私聊：分段已送达则抑制回合末整段重发")
+    failures += 0 if ok_f5 else 1
+
+    # 没有任何过程分段的普通回合：durable reply 必须照常发一条，不能被误吞。
+    bot = make_bot()
+    bot.rt = _RT(stream_enabled=False)
+    conv = target(bot)
+    await bot._handle_event({"type": "reply", "convKey": conv, "turnId": "G", "text": "只有最终答复", "tools": []})
+    plain = [c for c in bot.api.streams if c.get('plain')]
+    ok_f6 = len(plain) == 1 and "只有最终答复" in str(plain[0])
+    print(("ok   " if ok_f6 else "FAIL ") + "非流式私聊：无过程分段时最终答复仍由耐久 reply 兜底")
+    failures += 0 if ok_f6 else 1
+
+    # 判定标记必须由 durable reply 裁决，绝不能提前原样转发。
+    bot = make_bot()
+    bot.rt = _RT(stream_enabled=False)
+    conv = target(bot)
+    marked = "[[join: 3]]" + chr(10) + "你好呀"
+    await bot._handle_stream({"convKey": conv, "turnId": "J#0", "text": marked, "final": True})
+    ok_f7 = not bot.api.streams
+    print(("ok   " if ok_f7 else "FAIL ") + "非流式私聊：带 join 判定标记的分段不提前发送")
+    failures += 0 if ok_f7 else 1
+    await bot._handle_event({"type": "reply", "convKey": conv, "turnId": "J", "text": marked, "tools": []})
+    plain = [c for c in bot.api.streams if c.get('plain')]
+    ok_f8 = (len(plain) == 1 and "你好呀" in str(plain[0])
+             and "[[join" not in str(plain[0]))
+    print(("ok   " if ok_f8 else "FAIL ") + "非流式私聊：判定后由 durable reply 去掉标记并正常送达")
+    failures += 0 if ok_f8 else 1
 
     print("ALL PASS" if failures == 0 else f"{failures} FAILED")
     return 0 if failures == 0 else 1

@@ -156,6 +156,14 @@ class BridgeClient:
             payload={"convKey": conv_key, "preset": preset or ""},
         )
 
+    async def model(self, conv_key: str, query: str = "") -> Dict[str, Any]:
+        """List or switch this conversation Session's real DSH model."""
+        return await self._request("POST", "/model", payload={"convKey": conv_key, "query": query})
+
+    async def reasoning(self, conv_key: str, query: str = "") -> Dict[str, Any]:
+        """List or switch the reasoning effort of this Session's current model."""
+        return await self._request("POST", "/reasoning", payload={"convKey": conv_key, "query": query})
+
     async def pull(self, cursor: Optional[int], wait_ms: int) -> Dict[str, Any]:
         """Long-poll the outbox; cursor=None starts from the current tail."""
         params: Dict[str, Any] = {"wait": max(0, int(wait_ms))}

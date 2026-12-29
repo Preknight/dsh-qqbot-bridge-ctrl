@@ -210,6 +210,100 @@ function numberImageLines(lines) {
   }))
 }
 
+/** Normalize one model/reasoning/permission argument typed in QQ. */
+export const normalizeQuery = (value) => String(value ?? '').trim().toLowerCase().replace(/^[“”"'‘’]+|[“”"'‘’]+$/g, '').replace(/\s+/g, ' ')
+
+/** Flatten DSH 0.3's grouped model catalog without losing provider identity. */
+export function flattenCatalog(catalog) {
+  const rows = []
+  for (const group of Array.isArray(catalog?.groups) ? catalog.groups : []) {
+    const provider = String(group?.id ?? '')
+    if (provider === '') continue
+    for (const model of Array.isArray(group?.models) ? group.models : []) {
+      const id = String(model?.id ?? '')
+      if (id === '') continue
+      rows.push({
+        index: rows.length + 1,
+        provider,
+        providerName: String(group?.name ?? provider),
+        id,
+        name: String(model?.name ?? id),
+        description: String(model?.description ?? ''),
+        reasoning: model?.reasoning && Array.isArray(model.reasoning.efforts) ? {
+          defaultEffort: typeof model.reasoning.defaultEffort === 'string' ? model.reasoning.defaultEffort : '',
+          efforts: model.reasoning.efforts
+            .filter(effort => effort !== null && typeof effort === 'object' && typeof effort.id === 'string')
+            .map(effort => ({ id: effort.id, name: String(effort.name ?? effort.id), description: String(effort.description ?? '') })),
+        } : undefined,
+      })
+    }
+  }
+  return rows
+}
+
+/** Resolve the catalog default ({provider, model, reasoningEffort?}) into a selection. */
+export function catalogDefault(catalog) {
+  const value = catalog?.default
+  if (value === null || typeof value !== 'object') return undefined
+  const provider = String(value.provider ?? '').trim()
+  const model = String(value.model ?? '').trim()
+  if (provider === '' || model === '') return undefined
+  const reasoningEffort = typeof value.reasoningEffort === 'string' ? value.reasoningEffort.trim() : ''
+  return { provider, model, reasoningEffort }
+}
+
+/** Apply the archived bridge's Chinese effort aliases to whatever efforts this model advertises. */
+export function resolveReasoningEffort(efforts, raw) {
+  const query = normalizeQuery(raw)
+  if (query === '') return undefined
+  const rows = Array.isArray(efforts) ? efforts : []
+  if (/^\d+$/.test(query)) {
+    const at = Number(query) - 1
+    if (Number.isInteger(at) && at >= 0 && at < rows.length) return { effort: rows[at] }
+  }
+  const exact = rows.filter(effort => normalizeQuery(effort.id) === query || normalizeQuery(effort.name) === query)
+  if (exact.length === 1) return { effort: exact[0] }
+  const aliases = [
+    { ids: ['off', 'none', 'disabled'], text: ['关', '关闭', '不思考', '无', 'off', 'none'] },
+    { ids: ['minimal'], text: ['极低', '最少', '最小', 'minimal'] },
+    { ids: ['low'], text: ['低', '轻量', 'low'] },
+    { ids: ['medium'], text: ['中', '均衡', '平衡', 'medium'] },
+    { ids: ['high'], text: ['高', '深度', 'high'] },
+    { ids: ['xhigh', 'max', 'maximum'], text: ['极高', '最高', '最大', '超高', 'xhigh', 'max', 'maximum'] },
+  ]
+  const alias = aliases.find(group => group.text.includes(query))
+  if (alias !== undefined) {
+    const matched = rows.filter(effort => alias.ids.includes(normalizeQuery(effort.id)))
+    if (matched.length === 1) return { effort: matched[0] }
+    if (matched.length > 1) return { candidates: matched }
+  }
+  const partial = rows.filter(effort => normalizeQuery(effort.id).includes(query) || normalizeQuery(effort.name).includes(query))
+  if (partial.length === 1) return { effort: partial[0] }
+  if (partial.length > 1) return { candidates: partial }
+  return { unknown: true }
+}
+
+/** Map the archived permission names onto DSH's live permission preset ids. */
+export function resolvePermissionPreset(names, raw) {
+  const query = normalizeQuery(raw)
+  const rows = Array.isArray(names) ? names.map(String) : []
+  if (query === '') return undefined
+  if (/^\d+$/.test(query)) {
+    const at = Number(query) - 1
+    return Number.isInteger(at) && at >= 0 && at < rows.length ? rows[at] : undefined
+  }
+  const direct = rows.find(name => normalizeQuery(name) === query)
+  if (direct !== undefined) return direct
+  const aliases = [
+    { target: 'read-only', text: ['只读', '只读模式', '只读权限', 'read', 'readonly', 'ro'] },
+    { target: 'workspace-write', text: ['工作区', '工作区写入', '工作区写', '编辑', '可写', '读写', 'workspace', 'write', 'workspacewrite'] },
+    { target: 'danger-full-access', text: ['完全', '完全权限', '完全访问', '全部', '最高', '危险', 'full', 'fullaccess', 'danger', 'yolo', 'admin'] },
+  ]
+  const alias = aliases.find(group => group.text.includes(query))
+  if (alias !== undefined) return rows.find(name => normalizeQuery(name) === alias.target)
+  return rows.find(name => normalizeQuery(name).includes(query))
+}
+
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
   const logPath = join(dirname(config.statePath), 'bridge.log')
@@ -1047,6 +1141,33 @@ export function apply(ctx, rawConfig) {
     if (explicit !== undefined && explicit.provider !== '' && explicit.model !== '') return explicit
     return profileModelSelection() ?? EMPTY_MODEL_SELECTION
   }
+  const modelCatalog = async () => {
+    const controller = host.modelController
+    if (controller === undefined || typeof controller.catalog !== 'function') return { error: '模型目录不可用（宿主没有 modelController）' }
+    try {
+      const catalog = await controller.catalog()
+      return { catalog, rows: flattenCatalog(catalog), defaultSelection: catalogDefault(catalog) }
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+  /** Effective selection of a Session through the official Host API (may resume a cold Session). */
+  const sessionModelSelection = async (sessionId) => {
+    const controller = host.sessionController
+    if (sessionId === '' || controller === undefined || typeof controller.resolveAgent !== 'function') return undefined
+    const resolved = await controller.resolveAgent(sessionId)
+    if (resolved === null || typeof resolved !== 'object' || resolved.agent === undefined) return undefined
+    const current = resolved.agent?.model?.current?.()
+    if (current === null || typeof current !== 'object') return undefined
+    const provider = String(current.provider ?? '').trim()
+    const model = String(current.model ?? '').trim()
+    if (provider === '' || model === '') return undefined
+    return { provider, model, reasoningEffort: typeof current.reasoningEffort === 'string' ? current.reasoningEffort.trim() : '' }
+  }
+  const autoModelForConv = (convKey) => {
+    const value = modelForConv(convKey)
+    return value.provider !== '' && value.model !== '' ? value : undefined
+  }
   const settingsFile = () => join(config.dataDir, 'settings.json')
   const readSettingsFromDisk = async () => {
     try {
@@ -1095,10 +1216,14 @@ export function apply(ctx, rawConfig) {
   const saveSettings = async (patch) => {
     const fs = await import('node:fs/promises')
     const merged = Object.assign(currentSettings(), await readSettingsFromDisk())
+    let modelRoutingChanged = false
     for (const [key, value] of Object.entries(patch && typeof patch === 'object' ? patch : {})) {
       if (MODEL_KEYS.has(key)) {
         const cleaned = cleanModelSelection(value)
-        if (cleaned !== undefined) merged[key] = cleaned
+        if (cleaned !== undefined) {
+          if (JSON.stringify(cleanModelSelection(merged[key])) !== JSON.stringify(cleaned)) modelRoutingChanged = true
+          merged[key] = cleaned
+        }
         continue
       }
       if (!SETTINGS_KEYS.has(key)) continue
@@ -1113,6 +1238,11 @@ export function apply(ctx, rawConfig) {
     await fs.mkdir(config.dataDir, { recursive: true })
     await fs.writeFile(settingsFile(), JSON.stringify(merged, null, 2), 'utf8')
     for (const [key, value] of Object.entries(merged)) config[key] = value
+    if (modelRoutingChanged) {
+      // Panel routing is channel-wide; explicit /模型 picks were one-off Session choices.
+      await store.clearModelOverrides()
+      log('model routing changed: cleared per-session model overrides')
+    }
     log(`plugin settings saved: ${JSON.stringify(merged)}`)
     // The receipt always carries the effective view (unset channel = profile value),
     // while settings.json above keeps only explicit choices.
@@ -1401,7 +1531,8 @@ export function apply(ctx, rawConfig) {
       // Casual chat is latency-bound: pin each Session to the model routed for
       // its channel (group / c2c). Re-pin when the routing changed; a failure is
       // not remembered so the next message retries.
-      const routedModel = modelForConv(convKey)
+      const manualModel = store.modelOverrideOf(sessionId)
+      const routedModel = manualModel ?? modelForConv(convKey)
       const routedSignature = routedModel.provider !== '' && routedModel.model !== ''
         ? `${routedModel.provider}/${routedModel.model}/${routedModel.reasoningEffort}`
         : ''
@@ -1413,7 +1544,7 @@ export function apply(ctx, rawConfig) {
             model: routedModel.model,
             ...(routedModel.reasoningEffort !== '' ? { reasoningEffort: routedModel.reasoningEffort } : {}),
           })
-          log(`model pinned for ${sessionId} (${routedModel.provider}/${routedModel.model} effort=${routedModel.reasoningEffort || 'default'})`)
+          log(`${manualModel === undefined ? 'model pinned' : 'manual model applied'} for ${sessionId} (${routedModel.provider}/${routedModel.model} effort=${routedModel.reasoningEffort || 'default'})`)
           selected.set(sessionId, routedSignature)
         } catch (error) {
           log(`selectModel failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
@@ -1561,6 +1692,222 @@ export function apply(ctx, rawConfig) {
         return { ok: false, error: 'execute failed: ' + (error instanceof Error ? error.message : String(error)) }
       }
     },
+    /** /模型 [序号|名称|provider/model|默认|自动]: inspect and switch this DSH Session's real model. */
+    model: async (body) => {
+      await ready
+      const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
+      const query = normalizeQuery(body?.query)
+      if (convKey === '') return { ok: false, error: 'convKey required' }
+      const info = await modelCatalog()
+      if (info.error !== undefined) return { ok: false, error: info.error }
+      const { catalog, rows } = info
+      const sessionId = store.sessionOf(convKey)
+      let current
+      let currentError = ''
+      try { current = await sessionModelSelection(sessionId) } catch (error) { currentError = error instanceof Error ? error.message : String(error) }
+      const route = autoModelForConv(convKey)
+      const override = sessionId === undefined ? undefined : store.modelOverrideOf(sessionId)
+      const controller = host.sessionController
+      const listResult = () => {
+        const groups = []
+        const byProvider = new Map()
+        for (const row of rows) {
+          let group = byProvider.get(row.provider)
+          if (group === undefined) {
+            group = { id: row.provider, name: row.providerName, models: [] }
+            byProvider.set(row.provider, group)
+            groups.push(group)
+          }
+          const model = { index: row.index, id: row.id, name: row.name, description: row.description }
+          if (row.reasoning !== undefined) model.reasoning = row.reasoning
+          group.models.push(model)
+        }
+        return {
+          ok: true,
+          kind: 'list',
+          current: current ?? null,
+          ...(currentError !== '' ? { currentError } : {}),
+          override: override !== undefined,
+          auto: route ?? null,
+          default: info.defaultSelection ?? null,
+          groups,
+        }
+      }
+      if (query === '' || ['列表', 'list', 'ls', '?'].includes(query)) {
+        if (rows.length === 0) return { ok: false, error: 'DSH 没有返回任何可用模型' }
+        return listResult()
+      }
+      if (controller === undefined || typeof controller.selectModel !== 'function') return { ok: false, error: 'sessionController.selectModel 不可用' }
+      if (sessionId === undefined) return { ok: false, error: '当前还没有绑定会话，先发一条消息或 /切换 工作区再试' }
+      const applySelection = async (selection, kind, extra = {}) => {
+        try {
+          const landed = await controller.selectModel({
+            sessionId,
+            provider: selection.provider,
+            model: selection.model,
+            ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+          })
+          const landedProvider = String(landed?.provider ?? selection.provider)
+          const landedModel = String(landed?.model ?? selection.model)
+          let effective = {
+            provider: landedProvider,
+            model: landedModel,
+            reasoningEffort: typeof landed?.reasoningEffort === 'string' ? landed.reasoningEffort : (selection.reasoningEffort ?? ''),
+          }
+          try { effective = (await sessionModelSelection(sessionId)) ?? effective } catch (error) { /* selectModel's acknowledgement is authoritative enough */ }
+          await store.setModelOverride(sessionId, effective)
+          selected.set(sessionId, `${effective.provider}/${effective.model}/${effective.reasoningEffort}`)
+          log(`manual model for ${convKey}: ${effective.provider}/${effective.model} effort=${effective.reasoningEffort || 'default'}`)
+          return { ok: true, kind, current: effective, override: true, ...extra }
+        } catch (error) {
+          return { ok: false, error: '切换模型失败：' + (error instanceof Error ? error.message : String(error)) }
+        }
+      }
+      if (['自动', 'auto', '重置', 'reset', '跟随'].includes(query)) {
+        await store.clearModelOverride(sessionId)
+        selected.delete(sessionId)
+        const target = route ?? info.defaultSelection
+        if (target === undefined) {
+          log(`manual model override cleared for ${sessionId}; no route, DSH model default remains`)
+          return { ok: true, kind: 'reset', current: current ?? null, override: false, auto: null, default: info.defaultSelection ?? null }
+        }
+        try {
+          await controller.selectModel({
+            sessionId,
+            provider: target.provider,
+            model: target.model,
+            ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+          })
+          let effective = { provider: target.provider, model: target.model, reasoningEffort: target.reasoningEffort ?? '' }
+          try { effective = (await sessionModelSelection(sessionId)) ?? effective } catch (error) { /* retain requested fallback */ }
+          // Keep selected empty: next inbound re-applies channel routing if settings change.
+          log(`manual model override cleared for ${convKey}; following ${route === undefined ? 'catalog default' : 'channel routing'}`)
+          return { ok: true, kind: 'reset', current: effective, override: false, auto: route ?? null, default: info.defaultSelection ?? null }
+        } catch (error) {
+          return { ok: false, error: '恢复自动模型失败：' + (error instanceof Error ? error.message : String(error)) }
+        }
+      }
+      let matches = []
+      if (/^\d+$/.test(query)) {
+        const picked = rows[Number(query) - 1]
+        if (picked !== undefined) matches = [picked]
+      } else if (query === '默认' || query === 'default') {
+        const base = info.defaultSelection
+        if (base !== undefined) matches = rows.filter(row => row.provider === base.provider && row.id === base.model)
+      }
+      if (matches.length === 0) {
+        const exact = rows.filter(row =>
+          normalizeQuery(row.id) === query
+          || normalizeQuery(row.name) === query
+          || normalizeQuery(`${row.provider}/${row.id}`) === query
+          || normalizeQuery(`${row.provider}:${row.id}`) === query
+          || normalizeQuery(`${row.provider}/${row.name}`) === query
+          || normalizeQuery(row.id).replace(/^.*\//, '') === query)
+        const partial = exact.length > 0 ? exact : rows.filter(row =>
+          normalizeQuery(row.id).includes(query) || normalizeQuery(row.name).includes(query))
+        matches = partial
+      }
+      if (matches.length === 0) {
+        return { ok: false, error: `没有找到模型“${String(body?.query ?? '').trim()}”，发 /模型 查看编号和名称`, candidates: [] }
+      }
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          error: `“${String(body?.query ?? '').trim()}”匹配到多个模型，请用编号或 provider/model 指定`,
+          candidates: matches.map(row => ({ index: row.index, provider: row.provider, providerName: row.providerName, id: row.id, name: row.name })),
+        }
+      }
+      const chosen = matches[0]
+      if (current !== undefined && current.provider === chosen.provider && current.model === chosen.id) {
+        const selectedHere = override !== undefined
+        if (!selectedHere) await store.setModelOverride(sessionId, current)
+        selected.set(sessionId, `${current.provider}/${current.model}/${current.reasoningEffort}`)
+        return { ok: true, kind: 'unchanged', current, override: true }
+      }
+      // Switching models starts at the new model's advertised default effort; /思考 changes it afterwards.
+      const selection = {
+        provider: chosen.provider,
+        model: chosen.id,
+        reasoningEffort: chosen.reasoning?.defaultEffort ?? '',
+      }
+      return await applySelection(selection, 'switched', { model: { index: chosen.index, provider: chosen.provider, providerName: chosen.providerName, id: chosen.id, name: chosen.name } })
+    },
+
+    /** /思考 [序号|名称|默认]: inspect and switch reasoning effort for this Session's current model. */
+    reasoning: async (body) => {
+      await ready
+      const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
+      const rawQuery = String(body?.query ?? '').trim()
+      const query = normalizeQuery(rawQuery)
+      if (convKey === '') return { ok: false, error: 'convKey required' }
+      const sessionId = store.sessionOf(convKey)
+      if (sessionId === undefined) return { ok: false, error: '当前还没有绑定会话，先发一条消息或 /切换 工作区再试' }
+      const controller = host.sessionController
+      if (controller === undefined || typeof controller.selectModel !== 'function') return { ok: false, error: 'sessionController.selectModel 不可用' }
+      const info = await modelCatalog()
+      if (info.error !== undefined) return { ok: false, error: info.error }
+      let current
+      try { current = await sessionModelSelection(sessionId) } catch (error) { current = undefined }
+      const target = current ?? store.modelOverrideOf(sessionId) ?? autoModelForConv(convKey) ?? info.defaultSelection
+      if (target === undefined) return { ok: false, error: '读不到当前模型，先发 /模型 查看或选择一个模型' }
+      const row = info.rows.find(item => item.provider === target.provider && item.id === target.model)
+      if (row === undefined) return { ok: false, error: `当前模型 ${target.provider}/${target.model} 不在模型目录里，无法读取思考档位` }
+      const reasoning = row.reasoning
+      const modelInfo = { index: row.index, provider: row.provider, providerName: row.providerName, id: row.id, name: row.name }
+      if (reasoning === undefined || reasoning.efforts.length === 0) {
+        return { ok: false, error: `当前模型 ${row.name} 不支持可选思考档位`, model: modelInfo, efforts: [] }
+      }
+      const list = {
+        ok: true,
+        kind: 'list',
+        current: current ?? null,
+        model: modelInfo,
+        efforts: reasoning.efforts,
+        defaultEffort: reasoning.defaultEffort ?? '',
+      }
+      if (query === '' || ['列表', 'list', 'ls', '?'].includes(query)) return list
+      let effortId = ''
+      if (['默认', 'default', '重置', 'reset'].includes(query)) {
+        effortId = reasoning.defaultEffort ?? ''
+      } else {
+        const resolved = resolveReasoningEffort(reasoning.efforts, rawQuery)
+        if (resolved?.unknown) {
+          return { ok: false, error: `该模型没有“${rawQuery}”这个思考档位`, model: modelInfo, efforts: reasoning.efforts }
+        }
+        if (Array.isArray(resolved?.candidates)) {
+          return {
+            ok: false,
+            error: `“${rawQuery}”匹配到多个思考档位，请用编号或 id 指定`,
+            model: modelInfo,
+            efforts: reasoning.efforts,
+            candidates: resolved.candidates,
+          }
+        }
+        effortId = resolved?.effort?.id ?? ''
+      }
+      try {
+        const landed = await controller.selectModel({
+          sessionId,
+          provider: row.provider,
+          model: row.id,
+          ...(effortId !== '' ? { reasoningEffort: effortId } : {}),
+        })
+        let effective = {
+          provider: row.provider,
+          model: row.id,
+          reasoningEffort: typeof landed?.reasoningEffort === 'string' ? landed.reasoningEffort : effortId,
+        }
+        try { effective = (await sessionModelSelection(sessionId)) ?? effective } catch (error) { /* acknowledgement is enough */ }
+        await store.setModelOverride(sessionId, effective)
+        selected.set(sessionId, `${effective.provider}/${effective.model}/${effective.reasoningEffort}`)
+        log(`manual reasoning for ${convKey}: ${effective.provider}/${effective.model} effort=${effective.reasoningEffort || 'default'}`)
+        const active = reasoning.efforts.find(effort => effort.id === effective.reasoningEffort)
+        return { ok: true, kind: 'switched', current: effective, model: modelInfo, efforts: reasoning.efforts, defaultEffort: reasoning.defaultEffort ?? '', effortName: active?.name ?? (effective.reasoningEffort || '默认') }
+      } catch (error) {
+        return { ok: false, error: '切换思考档位失败：' + (error instanceof Error ? error.message : String(error)) }
+      }
+    },
+
     permission: async (body) => {
       await ready
       const convKey = typeof body?.convKey === 'string' ? body.convKey.trim() : ''
@@ -1591,11 +1938,13 @@ export function apply(ctx, rawConfig) {
           ok: names.length > 0,
           names,
           current: liveCurrent() || (service && typeof service.defaultPreset === 'string' ? service.defaultPreset : ''),
+          defaultPreset: service && typeof service.defaultPreset === 'string' ? service.defaultPreset : '',
           note: names.length > 0 ? '' : 'permissionPresets 服务不可用（这条 DSH 没启用权限预设）',
         }
       }
-      if (names.length > 0 && !names.includes(preset)) {
-        return { ok: false, error: 'unknown preset: ' + preset, names }
+      const wanted = resolvePermissionPreset(names, preset)
+      if (names.length > 0 && wanted === undefined) {
+        return { ok: false, error: '未知权限档位: ' + preset, names }
       }
       const sessionController = host.sessionController
       let sessionId = store.sessionOf(convKey)
@@ -1627,19 +1976,34 @@ export function apply(ctx, rawConfig) {
       // 之前用 sessionController.prompt 发文本，斜杠命令不会被解释，只会变成一条用户消息。
       let sessions = undefined
       try { sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined } catch (error) { sessions = undefined }
-      const session = sessions && typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined
+      let session = sessions && typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined
+      if (session === undefined && sessionController !== undefined && typeof sessionController.resolveAgent === 'function') {
+        try {
+          const resolved = await sessionController.resolveAgent(sessionId)
+          session = resolved?.agent?.session
+        } catch (error) { session = undefined }
+      }
       if (session === undefined) return { ok: false, error: '会话还没加载，先聊一句再试' }
-      if (service === undefined || typeof service.set !== 'function') {
+      if (service === undefined || (typeof service.setPreset !== 'function' && typeof service.set !== 'function')) {
         return { ok: false, error: 'permissionPresets 服务不可用' }
       }
+      let landed = ''
       try {
-        service.set(session, preset)
+        if (typeof service.setPreset === 'function') {
+          // DSH 0.3.0-rc.3 public write path: @Remote setPreset resolves the
+          // live Session by id and returns the read-side selection.
+          const selection = await service.setPreset({ sessionId: String(sessionId), preset: wanted ?? preset })
+          landed = typeof selection?.currentValue === 'string' ? selection.currentValue : ''
+        } else {
+          // Newer hosts expose set(session, name) instead; keep both supported.
+          await service.set(session, wanted ?? preset)
+          landed = typeof service.current === 'function' ? service.current(session) : ''
+        }
       } catch (error) {
         return { ok: false, error: 'set failed: ' + (error instanceof Error ? error.message : String(error)) }
       }
-      let landed = ''
-      try { landed = typeof service.current === 'function' ? service.current(session) : '' } catch (error) { landed = '' }
-      return { ok: true, switched: preset, current: landed, names }
+      if (landed === '') { try { landed = typeof service.current === 'function' ? service.current(session) : '' } catch (error) { landed = '' } }
+      return { ok: true, switched: wanted ?? preset, current: landed, names, defaultPreset: service && typeof service.defaultPreset === 'string' ? service.defaultPreset : '' }
     },
 
     judge: async (body) => {

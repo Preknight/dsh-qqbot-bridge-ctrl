@@ -7,7 +7,7 @@ import { dirname } from 'node:path'
 
 /** Empty mapping document. */
 function emptyState() {
-  return { version: 1, conversations: {}, sessions: {}, approvalTargets: {}, returns: {}, scopes: {} }
+  return { version: 1, conversations: {}, sessions: {}, approvalTargets: {}, returns: {}, scopes: {}, modelOverrides: {} }
 }
 
 export class ConversationStore {
@@ -32,6 +32,7 @@ export class ConversationStore {
           approvalTargets: { ...(parsed.approvalTargets ?? {}) },
           returns: { ...(parsed.returns ?? {}) },
           scopes: { ...(parsed.scopes ?? {}) },
+          modelOverrides: { ...(parsed.modelOverrides ?? {}) },
         }
       }
     } catch (error) {
@@ -65,6 +66,42 @@ export class ConversationStore {
   /** Forget an explicit workspace choice (auto-group or an ungrouped session takes over). */
   async clearScope(convKey) {
     delete this.#data.scopes[convKey]
+    await this.#flush()
+  }
+
+  /** A QQ command's explicit per-Session model choice; it outranks channel routing. */
+  modelOverrideOf(sessionId) {
+    const value = this.#data.modelOverrides[sessionId]
+    if (value === null || typeof value !== 'object') return undefined
+    if (typeof value.provider !== 'string' || value.provider === '' || typeof value.model !== 'string' || value.model === '') return undefined
+    return {
+      provider: value.provider,
+      model: value.model,
+      reasoningEffort: typeof value.reasoningEffort === 'string' ? value.reasoningEffort : '',
+    }
+  }
+
+  /** Remember the model picked inside this DSH Session (never a channel-wide route). */
+  async setModelOverride(sessionId, selection) {
+    this.#data.modelOverrides[sessionId] = {
+      provider: selection.provider,
+      model: selection.model,
+      reasoningEffort: selection.reasoningEffort ?? '',
+    }
+    await this.#flush()
+  }
+
+  /** Return one Session to the channel/profile model route. */
+  async clearModelOverride(sessionId) {
+    if (this.#data.modelOverrides[sessionId] === undefined) return
+    delete this.#data.modelOverrides[sessionId]
+    await this.#flush()
+  }
+
+  /** A model-routing settings change returns affected Sessions to automatic routing. */
+  async clearModelOverrides() {
+    if (Object.keys(this.#data.modelOverrides).length === 0) return
+    this.#data.modelOverrides = {}
     await this.#flush()
   }
 
