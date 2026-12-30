@@ -3349,7 +3349,10 @@ class DSHBot(Client):
         history_lines: Optional[List[str]] = None,
     ) -> None:
         self._release_if_stuck(conv_key)
-        if self._inflight.get(conv_key, 0) > 0 or conv_key in self.queued:
+        # 群聊仍在本地攒队列；私聊运行中由桥接层实时交给 DSH steer 注入当前回合。
+        # 已经排进本地队列的会话保持原行为，避免新旧路径交叉导致乱序。
+        local_busy = self._inflight.get(conv_key, 0) > 0
+        if conv_key in self.queued or (local_busy and not conv_key.startswith("c2c:")):
             self._merge_queued(
                 conv_key, text, images or [], sender_name, is_owner, chime, chat,
                 items=items, history_lines=history_lines,
@@ -3380,7 +3383,7 @@ class DSHBot(Client):
         if rendered_history:
             extra["history_lines"] = rendered_history
         try:
-            await self.bridge.inbound(
+            inbound_result = await self.bridge.inbound(
                 conv_key=conv_key,
                 text=text,
                 sender_name=sender_name,
@@ -3398,11 +3401,21 @@ class DSHBot(Client):
             log.error("inbound failed: %s", error)
             await self.send_text(conv_key, "哎呀，本鱼似乎出了一点问题。")
             return
-        self._submitted_at[conv_key] = time.time()
-        self._inflight[conv_key] = self._inflight.get(conv_key, 0) + 1
-        self._inflight_at[conv_key] = time.time()
-        if not chime:
-            self._arm_ack(conv_key)
+        now = time.time()
+        self._submitted_at[conv_key] = now
+        if isinstance(inbound_result, dict) and inbound_result.get("mode") == "steer":
+            # steer 注入的是正在运行的同一个 turn，不会多出一次 reply/turn-end；
+            # 只在之前没有本地活跃回合时（例如 steer 进 Web 发起的回合）占一个计数。
+            if self._inflight.get(conv_key, 0) <= 0:
+                self._inflight[conv_key] = 1
+                self._inflight_at[conv_key] = now
+                if not chime:
+                    self._arm_ack(conv_key)
+        else:
+            self._inflight[conv_key] = self._inflight.get(conv_key, 0) + 1
+            self._inflight_at[conv_key] = now
+            if not chime:
+                self._arm_ack(conv_key)
 
     async def _buffer_context(self, conv_key: str, text: str, sender_name: str) -> None:
         """Disabled on purpose: replaying chatter into every prompt bloated the

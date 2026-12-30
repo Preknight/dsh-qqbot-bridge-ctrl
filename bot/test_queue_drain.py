@@ -19,6 +19,12 @@ class StubBridge:
     async def pull(self, cursor, wait): return {"cursor": 0, "events": []}
 
 
+class SteerBridge(StubBridge):
+    async def inbound(self, **kw):
+        self.calls.append(kw)
+        return {"ok": True, "mode": "steer"}
+
+
 def make():
     config = dataclasses.replace(load_config(), ack_delay_s=0)
     bot = DSHBot.__new__(DSHBot)
@@ -84,6 +90,45 @@ async def main():
     ok3 = conv not in bot.queued
     print(("ok   " if ok3 else "FAIL ") + "队列已清空")
     failures += 0 if ok3 else 1
+
+    # 私聊运行中：不走本地合并队列，立即交给桥接层 steer；同一 turn 的多次 steer 不叠加 inflight。
+    import time
+    bot = make()
+    bot.bridge = SteerBridge()
+    c2c = "c2c:OWNEROPENID000000000000000000"
+    bot._register(c2c, "c2c", c2c.split(":", 1)[1], None)
+    bot._inflight[c2c] = 1
+    bot._inflight_at[c2c] = time.time()
+    await bot._submit(c2c, "先别改那个文件，先做 A", "主人", True, chime=True)
+    ok6 = (
+        len(bot.bridge.calls) == 1
+        and "先别改那个文件" in bot.bridge.calls[-1]["text"]
+        and c2c not in bot.queued
+        and bot._inflight.get(c2c) == 1
+    )
+    print(("ok   " if ok6 else "FAIL ") + "运行中的私聊立即直达桥接层 steer，不被本地排队吞掉")
+    failures += 0 if ok6 else 1
+
+    await bot._submit(c2c, "再补一句", "主人", True, chime=True)
+    ok7 = len(bot.bridge.calls) == 2 and bot._inflight.get(c2c) == 1 and c2c not in bot.queued
+    print(("ok   " if ok7 else "FAIL ") + "同一回合连续 steer 不重复累加 inflight")
+    failures += 0 if ok7 else 1
+
+    await bot._handle_event({"type": "reply", "convKey": c2c, "text": "完成", "tools": []})
+    ok8 = bot._inflight.get(c2c, 0) == 0
+    print(("ok   " if ok8 else "FAIL ") + "steer 后回合结束能正常清零 inflight")
+    failures += 0 if ok8 else 1
+
+    # 群聊仍保持原来的本地攒队列行为。
+    bot = make()
+    g = "group:GROUPOPENID"
+    bot._register(g, "group", "GROUPOPENID", None)
+    bot._inflight[g] = 1
+    bot._inflight_at[g] = time.time()
+    await bot._submit(g, "群友补一句", "群友A", False, chime=True)
+    ok9 = len(bot.bridge.calls) == 0 and g in bot.queued
+    print(("ok   " if ok9 else "FAIL ") + "群聊运行中仍进入本地队列")
+    failures += 0 if ok9 else 1
 
     class RTOn:
         def get_bool(self, key, default=True): return key == "persona_enabled"

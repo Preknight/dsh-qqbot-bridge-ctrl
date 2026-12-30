@@ -1870,6 +1870,7 @@ export function apply(ctx, rawConfig) {
       // 对应 agent.followup）。状态在真正提交前才读取，避免把上一条刚结束的
       // turn 误判为忙。steer 与状态竞争失败时退回 queue，不丢用户消息。
       let preferredMode = 'queue'
+      let acceptedMode = 'queue'
       try {
         const resolved = await sessionController.resolveAgent(sessionId)
         const activeAgent = resolved !== null && typeof resolved === 'object' ? resolved.agent : undefined
@@ -1893,6 +1894,7 @@ export function apply(ctx, rawConfig) {
       try {
         try {
           await sendPrompt(sessionId, preferredMode)
+          acceptedMode = preferredMode
           log(`prompt accepted for ${sessionId} mode=${preferredMode}`)
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
@@ -1900,7 +1902,7 @@ export function apply(ctx, rawConfig) {
             log(`steer rejected for ${sessionId} (${message}); retrying as queue`)
             await sendPrompt(sessionId, 'queue')
             rememberInbound()
-            return { ok: true, sessionId, accepted: true }
+            return { ok: true, sessionId, accepted: true, mode: 'queue' }
           }
           // 兜底：会话在投递这一刻消失（存储里查得到但宿主已不认）→ 换一个新会话重投一次。
           if (!/unknown (agent|session)|no such session|not found|不存在/i.test(message)) throw error
@@ -1915,12 +1917,13 @@ export function apply(ctx, rawConfig) {
           const attached = await attachWorkspace(sessionId, targetDir)
           if (!attached.ok) log(`auto-group attach failed (${convKey}): ${attached.reason}`)
           await sendPrompt(sessionId, 'queue')
+          acceptedMode = 'queue'
         }
       } finally {
         clearTimeout(timer)
       }
       rememberInbound()
-      return { ok: true, sessionId, accepted: true }
+      return { ok: true, sessionId, accepted: true, mode: acceptedMode }
     },
     stop: async (body) => {
       await ready
