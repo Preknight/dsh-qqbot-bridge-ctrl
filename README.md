@@ -1,257 +1,195 @@
-# dsh-bot — 把 DeepSeek Harness 接到 QQ
+# dsh-qqbot-bridge
 
-用 QQ 直接和 DSH 里的 agent 对话：群里 @机器人 聊天，私聊里远程办公。
-QQ 侧只做搬运，真正干活的是 DSH 里的 Session（有工具、有工作目录、有审批）。
+把 **DeepSeek Harness（DSH）** 接到 QQ 官方机器人：私聊里远程办公，群聊里 @ 它参与讨论。QQ 侧只负责消息收发，真正的推理、工具调用、文件读写、会话历史和权限审批都由 DSH 里的 Agent 完成。
 
-你的点歌机器人（`EX-ChatClone-Reloader`）和 SDK（`viseron-botpy`）全程只读，没有改动。
+本项目是 [MCviseron/dsh-qqbot-bridge](https://github.com/MCviseron/dsh-qqbot-bridge) 的增强 fork，当前版本 **0.11.1**。功能以本仓库默认分支和 [CHANGELOG.md](CHANGELOG.md) 为准；当前兼容测试覆盖 DSH `0.2.2-rc.5` 与 `0.3.x`（重点为模型、思考档位、权限、工作区和会话接口）。
 
-## 版本与变更
+## 主要特性
 
-- 变更记录：[CHANGELOG.md](CHANGELOG.md)（Keep a Changelog + 语义化版本，按 新增/修复/性能/重构… 分类）
-- 当前版本见 [plugin/package.json](plugin/package.json)；发布方式：`git tag plugin-v<版本号>` 触发 GitHub Actions，校验通过后用 OIDC 可信发布到 npm
-- 历史标签：`plugin-v0.2.1`（首个 npm 版本）
+- **私聊原文直达，回复分段落 QQ**
+  - 用户消息不再套旧人设、固定口吻或重复的工具说明；没有引用时，发给模型的正文就是原文。
+  - 人设、回复风格和工具使用由 DSH 自己的系统提示词、Agent 预设和工具目录负责。
+  - DSH 的过程正文、最终答复和工具活动可以按段转发到 QQ；默认 `stream_enabled=false`，用普通消息逐段发送，私聊也可开启平台流式。
+- **群聊有自己的上下文规则**
+  - `@机器人` 进入工作模式；不把“机器人主人”之类的框架硬塞进群友消息。
+  - 以 `@` 为锚点，只带它之前最近两条闲聊，并在短时间内收集之后最多两条；按时间顺序编号，整体最多四张图。
+  - 普通群聊由机器人决定是否插话；可输出静默标记保持沉默。插话判断只在配置的触发条件下进行。
+- **真正的 DSH 工作区与会话切换**
+  - `/切换` 读取 DSH `WorkspaceRegistry` 的真实工作区，选中后**延迟到下一真实消息才创建会话并挂载**，不造空会话。
+  - 会话列表、跨工作区切换、回到上一个会话都由插件管理；不依赖 `dsh-edit-file-workspace` 或会话搬家接口。
+  - 旧会话保留供 `/切回`；切换工作区或会话不自动搬运上下文。
+- **模型、思考与权限在 QQ 里调**
+  - 主人可用 `/模型`、`/思考`、`/权限` 查看当前会话的实时选项并切换。
+  - 手动选择按 Session 保存，优先于通道自动路由；修改通道路由会清掉手动覆盖。
+  - 同时兼容 DSH 0.3 的 `modelController` / `setPreset` 和 0.2.2 的 `llm` 目录 / `set(session, preset)`。
+- **回合来源隔离**
+  - 插件用自己为 QQ 提示词生成的 `requestId` 匹配回合来源；同一绑定会话里从 Web / 桌面端发起的回合不会转发到 QQ。
+  - 流式增量、正文、审批和提问都按来源门控。
+- **消息、媒体与 Markdown**
+  - 回复统一按 QQ Markdown 发送；标记在代码块等非协议位置出现时按正文处理，平台不支持时降级纯文本。
+  - 入站图片最多四张作为视觉输入；语音、视频、文件下载到本地 `shots/incoming`，把路径及平台转写注入上下文，单附件默认上限 50 MB。
+  - 发本地文件用 `qq_send_file` 工具；旧版 `send_file` 协议行仍兼容。表情可自动匹配，也可在独立行指定。
+- **远程操作与状态**
+  - 工具审批只发给主人单聊，按钮和文字回复都支持；超时按拒绝。
+  - `/停止` 中断当前回合但保留后续排队消息；所有列表每页 10 项并支持翻页。
+  - `/状态` 显示当前工作区、会话、模型、权限、运行状态与上下文窗口占用；`/上次回复` 可从 DSH 持久日志重看完整答复。
 
 ## 架构
 
-```
-QQ 群 / 私聊
-   │  WebSocket 网关（viseron_qqbotpy，AppID <你的AppID>）
-   ▼
-bot/  Python 机器人         ──POST /inbound──▶  plugin/  dsh-qq-bridge
-      只 import SDK，不改它                        │  ctx.sessionController.create / prompt
-      长轮询 GET /pull ◀──── 回复/审批 ◀────────────┤  ctx.on('session/event') 抓最终答复
-                                                  │  ctx.on('approval/request') 接管审批
-                                                  ▼
-                                     DSH Session（GUI 侧边栏可见）
-```
-
-- 一个 QQ 群 / 一个私聊默认绑定一个 DSH Session，上下文连续；多群互不串。DSH 0.3 下可以用 `/切换` 选真实工作区，再在该工作区的会话间切换。
-- 插件自己起 `127.0.0.1:39061`，带 `x-bridge-token`；只接受回环连接。
-- 审批只发主人单聊，按钮「允许 / 拒绝」+ 文字双通道，超时按拒绝。
-
-## 快速开始（别人拿到仓库怎么用）
-
-这条链路有**两半，都要装**：
-
-1. **插件**（`plugin/`）——装进 DSH（profile 里 `link:` 或 npm），起本地桥 `127.0.0.1:39061`；
-2. **机器人**（`bot/`）——Python 进程，连 QQ 网关，把消息推给桥、把回复发回 QQ。
-
-```bash
-# 机器人
-conda create -n ChatClone-BotPy python=3.12 -y && conda activate ChatClone-BotPy
-pip install -r bot/requirements.txt
-cp bot/.env.example bot/.env    # 填 APPID / APPSECRET / BRIDGE_TOKEN
-bot/run-bot.bat                 # 守护模式 + 设置页 127.0.0.1:39062
+```text
+QQ 群聊 / 单聊
+    │  QQ 开放平台官方 Bot API v2（WebSocket 事件 + 媒体上传）
+    ▼
+bot/   Python 机器人进程
+    │  ── POST /inbound、/switch-workspace 等 ──▶
+    │  ◀── GET /pull（长轮询回复、审批、提问）──
+    ▼
+plugin/   DSH Host 插件 dsh-qq-bridge（本地 HTTP 127.0.0.1:39061）
+    │  ctx.sessionController.create / prompt / selectModel
+    │  ctx.workspaceRegistry、ctx.sessionQuery、审批与事件
+    ▼
+DSH Session / Workspace / Agent（同样显示在 DSH GUI）
 ```
 
-完整步骤（含 profile 怎么写、第一次验收清单、常见故障）见 **[docs/INSTALL.md](docs/INSTALL.md)**；
-所有环境变量与运行时开关见 **[docs/CONFIG.md](docs/CONFIG.md)**；设计取舍见 [docs/DESIGN.md](docs/DESIGN.md)。
+- 一个 QQ 群或私聊绑定一个 DSH Session；同一时刻由插件管理其当前控制目标、工作区作用域和可切回的旧会话。
+- 本地桥只监听回环地址并校验 `x-bridge-token`；机器人通过长轮询接收事件。
+- 审批、提问和文件发送都走这条桥，不修改 QQ SDK；`viseron-qqbotpy` 只作为依赖使用。
 
-> 只装插件不装机器人：桥没人推消息，功能等于空转。
+## 环境要求
 
-## 功能
+- **DSH**：`0.2.2-rc.5` 或 `0.3.x`（兼容范围见上文；具体新版本行为以 DSH 发布说明为准）。
+- **Python**：推荐 3.12（一键安装脚本要求 3.10+），依赖见 [bot/requirements.txt](bot/requirements.txt)。
+- **系统**：Windows 10/11 是主要支持环境；其他系统可不用 `.bat` 脚本，手动启动 Python 进程。
+- **QQ 开放平台机器人**：已创建机器人并取得 `AppID` / `AppSecret`；需要的消息事件按 [docs/INSTALL.md](docs/INSTALL.md) 配置。
 
-- **私聊**：远程办公，能读写工作目录、跑命令、查资料；默认按段把过程正文直接发成普通消息（`stream_enabled=false`），打开平台流式后在单气泡内实时更新
-- **群聊**：`@机器人` 进工作模式；非全量模式下只响应 @ 与 `/命令`；全量模式下能看每条群消息，按节奏决定要不要插一句（会自己判断 `[NO_REPLY]`）；群聊不支持平台流式，过程正文同样逐段用普通消息转发
-- **引用消息**：识别 QQ 引用，区分「机器人自己 / 主人 / 群友」，把被引用原文一并给模型；图片、文件引用按种类标注
-- **审批**：工具的越权操作推送到主人单聊，按钮「允许 / 拒绝」+ 文字双通道，只有主人能批准
-- **图片**：能看群友/主人发的图（自动纠正截断的 JPEG、归一化到 RGB）
-- **表情包**：`[[sticker: 名字]]` 发本地表情包；`/帮助` 有完整命令表
-- **设置**：网页面板（`39062`）与 DSH 内设置页（设置 → 「QQ 机器人」）并存；「模型路由」里可给群聊 / 私聊分别选模型与推理强度（下拉来自宿主模型目录，改完下一条消息生效）
-- **QQ 内调模型与权限（仅主人）**：私聊发 `/模型`、`/思考`、`/权限` 查看实时可选项并切换当前会话；手动选择优先于设置页通道路由，改通道路由后清空手动覆盖。
-- **私聊原文直达**：单聊不再往用户消息前后拼旧人设、工具说明和固定口吻模板；没引用时发给模型的就是原文，有引用时只补真实引用内容。人设、回复风格和工具用法由 DSH 自己负责。
-- **群聊提示词减负**：群聊只保留发送者标签、必要引用和**尚未投递**的静默闲聊上下文；已进入 DSH 的历史不重复塞回下一条，回复风格、Markdown 和工具用法不再用固定模板重复。
-- **群聊 @ 上下文窗口**：某条 @ 标注为锚点，只带紧邻它之前的最近两条闲聊，并在短时间内收集紧随其后的最多两条；前后文按时间顺序编号，整体仍最多携带四张图。后续被捕获的消息不再单独触发插话判断。
-- **停止与分页**：主人发 `/停止` 可中断当前正在生成的回复（不会清空后续排队消息）；所有数据列表统一每页 10 项，用 `/上一页`、`/下一页` 翻页，编号保持全局连续。
-- **统一 Markdown 与媒体入站**：所有回复统一用 QQ Markdown 渲染（标题自动规范化，非法控制字符会被清理，平台拒绝时降级纯文本）；语音、视频和文件会下载到本地 `shots/incoming`，把绝对路径与平台转写文本注入模型上下文。
-- **可回看上次回复**：发给机器人 `/上次回复`，从 DSH 持久会话日志读取当前绑定会话最近一条可见的完整助手回复；不受 QQ 消息池 10 分钟保存时间、28 字摘要和分段发送影响。
+## 快速开始
 
-## 目录
+完整配置（profile、`cordis.patch.yml`、权限、首次验收与故障排查）见 **[docs/INSTALL.md](docs/INSTALL.md)**；环境变量和运行时开关见 **[docs/CONFIG.md](docs/CONFIG.md)**。
 
-```
-dsh-bot/
-├─ bot/               QQ 侧（Python，复用 conda 环境 ChatClone-BotPy 里已装的 SDK）
-│  ├─ main.py         事件处理、分段发送、审批路由
-│  ├─ bridge.py       与插件通信的回环 HTTP 客户端
-│  ├─ .env            本机私有配置（已 gitignore）
-│  ├─ .env.example    模板
-│  └─ run-bot.bat     启动脚本
-├─ plugin/            DSH Host 插件（纯 ESM JS，零第三方依赖）
-│  ├─ lib/index.js    cordis 插件：会话映射 + 注入 + 事件捕获 + 审批
-│  ├─ lib/server.js   回环 HTTP 与长轮询事件队列
-│  ├─ lib/store.js    会话映射持久化
-│  └─ test/*.mjs      离线自测（不需要 DSH）
-├─ workspace/         （备用）隔离沙盒目录
-└─ docs/DESIGN.md     设计决策、验证记录、回滚
+### 1. 装 DSH 插件
+
+`plugin/` 是纯 ESM 的 DSH Host 插件，无第三方运行时依赖。将仓库放到本机后，把 `plugin/` 以本地 link 或 npm 包安装进 DSH profile，并加入 bundle；然后按 [docs/INSTALL.md](docs/INSTALL.md) 写好桥接端口、token 与状态文件路径，重启 DSH。
+
+也可以在 DSH 的设置页安装/启用插件后，使用内置的「QQ 机器人」设置页完成机器人环境准备。
+
+### 2. 装并启动机器人
+
+```bat
+cd 项目目录
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r bot\requirements.txt
+copy bot\.env.example bot\.env
 ```
 
-## 运行
+编辑 `bot/.env`，至少填好：
 
-1) DSH 侧：插件已装进 `desktop` profile（`package.json` 依赖 + `dsh.profile.bundles` + `cordis.patch.yml` 的 `qq-bridge` 条目）。
-   健康检查：
+```ini
+APPID=你的机器人 AppID
+APPSECRET=你的机器人 AppSecret
+BRIDGE_TOKEN=与 DSH profile 的 qq-bridge.config.token 完全一致
+```
 
-       curl -H "x-bridge-token: <token>" http://127.0.0.1:39061/health
+启动：
 
-2) QQ 侧：双击 `bot\run-bot.bat`（或 `python bot/main.py`），看到 `bot online` 即可。
+```bat
+.venv\Scripts\python.exe -u bot\main.py --supervise
+```
 
-3) 在 QQ 里私聊机器人任意一句 → 自动认领主人（写入 `bot/state.json`）；
-   把机器人拉进群后 @它 即可聊天；群里发 `/绑定` 把你自己绑成该群主人。
+机器人运行后打开 `http://127.0.0.1:39062/` 可查看设置与运行状态。`bot\run-bot.bat` 作为后台启动入口，会优先探测同级 `venv`、conda 环境或 PATH 中的 Python；使用上面的 `.venv` 时请直接用 `.venv\Scripts\python.exe` 或 `.venv\Scripts\pythonw.exe` 启动。若要长期挂起，请参考 [docs/CONFIG.md](docs/CONFIG.md) 的启动方式说明；停止用 `--stop` 或 `bot\stop-bot.bat`。
 
-## 机器人命令
+> DSH 插件启用后也可以由它接管机器人进程生命周期；安装前请确认没有另一个同 AppID 的 supervisor 在运行。
 
-| 输入 | 作用 |
+### 3. 第一次验证
+
+1. 在 QQ 私聊机器人一句，第一条消息会认领主人并创建/绑定会话。
+2. 私聊发 `/状态`，应返回当前会话、工作区、模型和权限信息。
+3. 执行一个需要越权的操作，主人单聊应收到审批卡片；允许后才继续。
+4. 发 `/工作区` 查看 DSH 已登记的工作区，再用 `/切换 <序号|标题|路径>` 选择；下一条真实消息会在目标工作区创建并挂载新会话。
+5. 群聊中 @ 机器人 `/帮助` 可查看当前可用命令。
+
+## QQ 命令
+
+以下命令不区分私聊/群聊的均以私聊和群聊中 @ 机器人为准；只列常用入口，`/帮助` 会显示实际启用项。
+
+| 命令 | 说明 |
 |---|---|
-| 直接说话 / @机器人 | 转给 DSH，答复回到原会话 |
-| `/切换`、`/工作区`、`/ws` | 列出 DSH 已登记的工作区；带参数 `/切换 <序号\|标题\|路径>` **只选定工作区，不立即建会话**。下一条普通消息才在其中新开会话，或先发 `/会话` 选已有会话；原会话可用 `/切回` 回去 |
-| `/会话`、`/sessions` | 只列**当前工作区**的会话（编号、标题、session id、时间、是否处理中） |
-| `/会话 <序号\|标题>` | 切到当前工作区里的已有会话；不搬运上下文，后续消息进入所选会话 |
-| `/切会话 <序号\|标题\|session id>`、`/switch` | 直接切到指定会话；完整 session id 可跨工作区，切换后工作区跟随该会话 |
-| `/切回`、`/返回`、`/back` | 回到切换前的会话及其工作区 |
-| `/模型`、`/model` | 列出 DSH 实时模型目录、当前会话实际模型与通道自动路由；`/模型 <编号\|名称\|provider/id>` 只切换当前会话的模型（用该模型默认思考档位），`/模型 自动` 恢复通道路由，`/模型 默认` 选目录默认 |
-| `/思考`、`/thinking`、`/reasoning` | 列出当前模型真实支持的思考档位；`/思考 <编号\|名称\|低/中/高…>` 切档，`/思考 默认` 回模型默认；模型没有可选档位会直接报错 |
-| `/权限`、`/permission`、`/perm`、`/pr` | 列出 DSH 权限预设（只读 / 工作区可写 / 完全访问）；`/权限 <编号\|名称>` 只切当前会话，仍按 DSH 的审批规则执行 |
-| `/状态`、`/status`、`状态` | 显示当前控制目标：会话、真实工作区、模型与思考强度、权限档位、运行状态、上下文用量与窗口占比；刚选完工作区或 `/新会话` 尚未发消息时显示待生效的工作区作用域 |
-| `/停止`、`/stop` | （仅主人）中断当前会话正在生成的回复；已排队的下一条消息仍保留，需要一起清掉可再发 `/新会话` |
-| `/上次回复`、`上次回复` | （仅主人；群内限原主人）重看当前绑定会话最近一条可见的完整助手回复，直接从 DSH 持久会话日志读取，跳过推理-only 内容与静默控制标记 |
-| `/上一页`、`/prev`、`/下一页`、`/next` | 翻动最近一份列表（工作区、会话、模型、思考档位、权限、消息池、全部会话用量均每页 10 项，编号保持全局连续） |
-| `/新会话`、`/reset` | 清空绑定并在**当前选中的工作区**里新开 Session（没有选过工作区时沿用默认 `cwd`） |
-| `/绑定` | （群内）把你绑定为本群主人 |
-| `允许` / `拒绝` 或按钮 | 审批（仅主人单聊有效） |
-| `/帮助` | 说明 |
+| 直接发消息 / `@机器人` | 把消息送入当前绑定的 DSH Session，回复回到原会话 |
+| `/切换`、`/工作区`、`/ws` | 列出 DSH 已登记工作区；带参数时只选定工作区，下一条真实消息才在该工作区新开会话 |
+| `/会话`、`/sessions` | 列出当前工作区中的会话；`/会话 <序号\|标题>` 切到已有会话 |
+| `/切会话 <序号\|标题\|session id>`、`/switch` | 直接切到指定会话；工作区跟随目标会话 |
+| `/切回`、`/返回`、`/back` | 回到上一个会话及其工作区；工作区尚未发消息时只撤销待生效选择 |
+| `/新会话`、`/reset` | 清空绑定，在当前作用域内新开 Session；没有选择工作区时沿用默认 `cwd` |
+| `/模型`、`/model` | 列出模型、当前会话模型与通道路由；`/模型 <序号\|名称\|provider/id>` 切换，支持“自动”“默认” |
+| `/思考`、`/thinking`、`/reasoning` | 列出当前模型真实支持的思考档位并切换；“默认”回模型默认档位 |
+| `/权限`、`/permission`、`/perm`、`/pr` | 列出 DSH 权限预设并切换当前会话；仍按 DSH 的审批规则执行 |
+| `/状态`、`/status`、`状态` | 当前会话、工作区、模型/思考档位、权限、运行状态与上下文窗口用量 |
+| `/停止`、`/stop` | 仅主人：中断当前回合，不清空已排队的下一条消息 |
+| `/上次回复`、`上次回复` | 仅主人（群聊限原主人）：从 DSH 持久会话日志读取最近一条可见的完整助手答复 |
+| `/上一页`、`/prev`、`/下一页`、`/next` | 翻动最近一份列表；工作区、会话、模型、思考、权限、消息池、会话用量均每页 10 项 |
+| `/窗口`、`/截图 [标题\|前台]` | `capture_enabled` 打开时：列出可见窗口或截取指定/前台窗口并发回 QQ |
+| `/绑定` | 群内把自己绑定为本群主人 |
+| 按钮「允许 / 拒绝」或文字「允许 / 拒绝」 | 主人单聊中的审批交互 |
+| `/帮助` | 查看命令与当前配置摘要 |
 
-## 控制标记与转义
+模型、思考与权限切换仅主人可用；群友无权读取其他会话历史或修改这些设置。
 
-- 模型输出里的控制标记只在协议位置生效：`join` 只认整段开头（允许前导空白），`NO_REPLY` 只认整条只有该标记，`send_file` / `sticker` 只认独立成行的协议行且不解析 Markdown 围栏代码块里的内容。正文中间、行内代码和代码块里的字面写法会原样发送，不会被当成指令；普通回复也不会再因为提到这些标记而消失或附带发文件。
-- 入站消息若确实要以字面 `/` 开头（如正文就是 `/状态`），在整条消息最前面加反斜杠加半角斜杠：`\/状态`。只有这一个开头组合会解码成 `/` 并旁路全部指令路由，交给模型的正文保留斜杠；`//` 不是转义。普通 `/状态` 仍照常执行命令。
+## 控制标记与入站转义
+
+- 控制标记只在协议位置生效：静默标记 `NO_REPLY` 只认“整段仅有该标记”，`join:N` 只认段首，`send_file` / `sticker` 只认独立成行的协议指令；行内代码、代码块和普通句子里提到它们会按原文保留。完整规则在 [plugin/README.md](plugin/README.md) 与对应测试中。
+- 模型发文件优先用 `qq_send_file` 工具（可拿到成功/失败回执）；旧 `send_file` 协议行仍可用。
+- 若入站消息正文确实以半角 `/` 开头（例如正文就是 `/状态`），在整条消息最前面写 `\/`：只有这个开头组合会还原成字面 `/` 并旁路指令识别。`//` 不是转义，普通 `/状态` 仍照常执行命令。
 
 ## 安全边界
 
-- 审批请求只发到主人单聊；群友点按钮会被拒（`code=4 没有权限`）。
-- 群里默认按「普通群友」喂给模型：闲聊为主，要改文件/跑命令需主人审批。
-- 桥接会话默认落在 `D:\Program\QQ-Bot-Class\dsh-bot`，仍在 DSH 沙箱内。
-- `BRIDGE_TOKEN` 同时写在 `bot/.env` 与 profile 的 `qq-bridge` 条目里，两者必须一致。
-
-## 发仓库前的去敏
-
-- `bot/.env`（APPID/APPSECRET/BRIDGE_TOKEN）已在 `.gitignore`，仓库里只有 `.env.example`。
-- profile 的 `cordis.patch.yml` 属于本机 DSH 配置，不进本仓库。
-- 清理后再提交：`bot/state.json`、`bot/logs/`、`bot/groups.json`、`plugin/state/`、`.acl-recovery/`。
+- `.env`、真实凭据、运行状态、日志、截图和插件 `plugin/state/` **不入库也不打包**；仓库只有 `.env.example`。提交前请运行脚本或人工确认没有真实 AppID、AppSecret、openid 或 token。
+- 桥接端口只接受回环连接，并校验 `x-bridge-token`；不要把 `39061` 直接暴露到公网。需要跨机时请自建 TLS 反向代理并额外隔离权限。
+- 审批和提问只发主人单聊；群友点击按钮会被拒绝。DSH 的权限预设仍生效，`/权限` 不是跳过审批。
+- 发送本地文件受 `SEND_FILE_ROOTS` 约束；机器人只接收配置允许的通道/群。
+- 同一个 `AppID` 只能运行一个网关进程，避免与同一机器人的其他客户端争抢连接。
 
 ## 已知限制
 
-- 入站支持文本、图片（最多 4 张，下载后作为视觉输入）、引用消息，以及语音/视频/文件（下载到 `shots/incoming` 后把本地路径注入上下文，单个附件默认上限 50 MB；纯图片仍走视觉输入，不重复作为文件附件）。
-- QQ 被动回复窗口 5 分钟、同一条消息最多回 5 次；更久的结果会尝试主动消息，可能被额度拦。
-- 按钮渲染依赖客户端版本，文字「允许 / 拒绝」始终可用。
-- 同一个 AppID 只能跑一个网关进程（别再让点歌机器人用同一个 AppID）。
-- 工作区是 DSH 本体的注册表，插件不会靠猜目录来造分组；先在 DSH 界面添加目录。`/切换 <工作区>` 只选定工作区，下一条普通消息才在该工作区新开会话；要延续旧对话请先发 `/会话 <序号|标题>`。选中后尚未发消息时 `/切回` 只撤销选择。工作区切换和会话切换都不自动继承上下文。
-- `/模型`、`/思考` 的手动选择按 Session 保存，只影响当前 QQ 私聊/群绑定的会话，不改其他会话或全局默认；在设置页修改该通道的模型路由会清掉手动覆盖。`/权限` 改的是当前会话预设，不等同于跳过 DSH 对单次操作的审批。
+- 一个会话一次只处理一个回合；运行中收到的同一会话消息会排入队列，受 `stale_prompt_s` 限制，过旧会丢弃。
+- QQ 被动回复窗口约 5 分钟、同一消息最多回复 5 次；更晚或更多的回复会尝试主动消息，可能受平台额度限制。
+- 群全量消息（看非 @ 消息）依赖 QQ 开放平台的 `GROUP_MESSAGE_CREATE` 权限与审核；未开通时只有 @ 和命令可用。
+- 按钮渲染依赖 QQ 客户端版本，文字「允许 / 拒绝」始终是兜底。
+- 图片入站最多 4 张；普通图片走视觉输入，不重复作为文件附件注入。附件下载失败或超过大小限制时会在上下文中说明。
+- 同一绑定 Session 中从 DSH Web/桌面端发起的回合不转发到 QQ；未绑定的其他会话默认不向 QQ 外泄，开启 `takeoverAllSessions` 时的非 QQ 会话归主人私聊。
+- 工作区切换和会话切换不自动继承上下文；要延续同一对话，请用 `/会话`/`/切会话` 选回旧 Session，或用 `/切回` 撤销切换。
 
-回滚与排查见 `docs/DESIGN.md`。
-## v2 行为（2026-10-29，按你的反馈调整）
+## 目录结构
 
-| 能力 | 行为 |
-|---|---|
-| 审批 | 走 **QQ 主人单聊**：工具名 + 参数预览 + 模型理由 + 来源会话，附「允许 / 拒绝」按钮，也可直接回文字；超时按拒绝。桥接会话的审批不再进 GUI 弹窗（`prepend` 抢在瀑布最前，其它会话不受影响） |
-| 群主识别 | 先查平台 `get_group_member` 的 `member_role`（内邀能力，未开通时日志记一条 info），失败仍可 `/绑定` |
-| 发图 | 机器人下载附件（png/jpeg/webp/gif，≤8MB，最多 4 张）→ base64 → DSH 多模态输入 |
-| 表情 | 文本 emoji 直接可用；图片表情包（富媒体）暂未接 |
-| 群全量消息 | `GROUP_FULL_MODE=1` 时能看到每条群消息，但**不逐条回**：非 @ 消息只进滚动上下文（不耗 token）；攒够 `GROUP_CHIME_MIN` 条且过了 `GROUP_CHIME_COOLDOWN` 才自己插话一次，模型可回 `[NO_REPLY]` 保持沉默 |
-| 连续消息 | debounce：安静 `DEBOUNCE_MS`(1.8s) 或最长 `DEBOUNCE_MAX_MS`(6s) 后合并成一条 prompt |
-| 私聊自动建议 | 设置页打开「私聊自动建议」后，Agent 可从 `qq_suggest` 工具说明得知如何提供 1~3 条 ≤20 字建议（不再改写私聊正文提示词），随私聊回复的 `suggest_prompt` 显示在消息下方；有建议的流式回合按官方 append 协议并在空 `state=20` 收尾（末帧正文后等平台刷新），无建议回合保持原版流式；关闭则工具拒绝写入（SDK ≥0.5.0） |
-| Markdown | 回复含标题/列表/代码块/表格/粗体 → `msg_type=2 + markdown.content`；失败自动降级纯文本 |
-| 发送日志 | 每条成功发送记一行 `sent markdown|text (n chars, passive|proactive) to …`；失败记 WARNING 并自动降级重试 |
+```text
+.
+├─ bot/                 Python QQ 机器人：事件、媒体、命令、队列、设置页后端
+├─ plugin/              DSH Host 插件：桥接、会话/工作区/模型权限、设置页前端
+│  ├─ lib/index.js       插件入口与事件/接口实现
+│  ├─ lib/server.js      回环 HTTP + 长轮询事件队列
+│  ├─ lib/store.js       会话、作用域、手动选择等持久化
+│  ├─ test/*.test.mjs    Node 离线回归（含旧宿主兼容夹具）
+│  └─ README.md          插件配置与实现细节
+├─ docs/                安装、配置、设计与工作流
+├─ assets/              表情包等资源
+├─ CHANGELOG.md         版本记录
+└─ LICENSE              Apache-2.0
+```
 
-### 需要在 QQ 开放平台做一件事
+运行生成的 `shots/`、`logs/`、`bot/logs/`、`bot/state.json`、`plugin/state/` 与 `.venv` 均属于本地状态，不会进入源码压缩包。
 
-群里的「全量消息」要在机器人管理后台开启（消息 → 群消息 → 全量/全量接收）。没开也没关系，
-只是收不到非 @ 消息，其余功能照常。
+## 兼容性说明
 
-### .env 新增开关
+- **DSH 0.3.x**：模型目录优先用 `modelController.catalog()`，权限优先用 `permissionPresets.setPreset({ sessionId, preset })`；工作区通过 `workspaceRegistry` 与 `sessionController.create({ cwd })` 挂载。
+- **DSH 0.2.2-rc.5**：没有 `modelController` 时从注入的 `llm.listProviders()` / `listModels()` / `resolveModelInfo()` 建目录，默认项取 `agentDefaultModel.currentSelection()`；`selectModel` 同时兼容 `{ selected }` 与平铺返回；权限回退 `permissionPresets.set(session, preset)`；旧 `WorkspaceRegistry` 的 `list` / `resolveByPath` / `create` / `attachSession` 同样可用。
+- 旧版本兼容通过从 npm 获取的 0.2.2-rc.5 类型与接口行为夹具验证；若你的 DSH 是其他大版本或插件接口有变更，请先以 `CHANGELOG.md` 对应版本说明为准。
+- 切换工作区/会话不依赖私有搬家接口；`/分组` 旧会话搬迁失败时会保留原会话与上下文，不重建空会话。
 
-`GROUP_FULL_MODE`(1) `GROUP_CHIME_MIN`(8) `GROUP_CHIME_COOLDOWN`(240)
-`OWNER_ROLE_CHECK`(1) `DEBOUNCE_MS`(1800) `DEBOUNCE_MAX_MS`(6000)
-`MD_AUTO`(1) `IMAGE_MAX_MB`(8)
-## v3：图片与文件（2026-10-29 晚）
+## 开发与测试
 
-**收图（已验证）**：QQ 附件 → 机器人下载（png/jpeg/webp/gif，≤8MB，最多 4 张）→ base64 →
-DSH 多模态输入。验证方式：发一张 64×64 纯红 PNG 问「什么颜色」，answer = `红色`。
+- Node 测试：使用 DSH 自带 Node 或 Node 22.19+/24+ 运行 `plugin/test/*.test.mjs`（项目用原生 `node --test`）。
+- Python 测试：在 `bot/` 虚拟环境中逐个运行 `bot/test_*.py`；当前回归覆盖 Node 23 组、Python 37 组。测试会创建临时目录，建议在干净工作树运行并清理测试产物。
+- 设置页前端修改前先看 [plugin/docs/settings-ui-rules.md](plugin/docs/settings-ui-rules.md) 和 `plugin/test/settings-ui.test.mjs`。
+- 版本发布由 `plugin/package.json` 决定，变更请同步更新 [CHANGELOG.md](CHANGELOG.md)；详细开发约定见 [docs/WORKFLOW.md](docs/WORKFLOW.md) 与 [AGENT.md](AGENT.md)。
 
-**发图/发文件（已验证）**：模型在回复里单独一行写 `[[send_file: 绝对路径]]`，机器人把该文件
-走 QQ 富媒体上传（`upload_group_media` / `upload_c2c_media`，`srv_send_msg=True`）直接发到聊天，
-然后发剩下的文字。文件类型按扩展名判定：图片→1、视频→2、语音→3（需 silk/amr）、其它→4。
-安全边界：只允许 `SEND_FILE_ROOTS`（默认本仓库根 `D:\Program\QQ-Bot-Class\dsh-bot`）内的文件，
-越界只记一条 `refusing to send ...` 警告。
+## 许可
 
-日志对照：`sent file blue.png (type=1) to c2c:…`。
-
-**表情包**：等同图片，模型生成/找到 png/gif 用同一个 marker 发即可；纯文本 emoji 一直可用。
-
-**按钮**：群/单聊的 `keyboard` 只在 Markdown 消息（`msg_type=2`）下渲染——审批卡片已强制走 MD，
-点按钮等价于发「允许/拒绝 <审批id>」，两条路都能被 `parse_decision` 认出。
-### 运行方式（重要）
-
-机器人**不要**挂在 DSH 的后台任务里跑：DSH 的「自动重启」会等所有后台任务结束，
-挂在里面就永远等下去（提示「后台任务未结束，等待重启」）。
-
-- 日常：双击 `bot\run-bot.bat`（前台窗口，Ctrl+C 退出）
-- 想后台常驻且不阻塞 DSH 重启：
-  `Start-Process 'C:\Users\25639\.conda\envs\ChatClone-BotPy\python.exe' -ArgumentList '-u','main.py' -WorkingDirectory 'D:\Program\QQ-Bot-Class\dsh-bot\bot' -WindowStyle Hidden`
-- 验证：`logs\viseron_qqbotpy.log` 里出现 `[DSH] bot online` 与 `bridge ready`
-### 运行方式（三种，2026-10-29 定版）
-
-| 命令 | 行为 |
-|---|---|
-| `python main.py` | 只跑一个进程，退出就退出 |
-| `python main.py --supervise` | **受监督**：崩溃/被杀/异常退出后自动重启（2s→5s→15s→30s 退避，稳定 5 分钟后重置）。可以挂在 DSH 后台任务里 |
-| `python main.py --stop` | **有意识地停**：先写 `state/stop.flag`，再只杀子进程，监督进程看到标记后自己退出（不会重启），5 秒不退则强杀 |
-
-- 双击 `bot\run-bot.bat` = `--supervise`；双击 `bot\stop-bot.bat` = `--stop`。
-- 崩溃与主动停止的区别只有 `state/stop.flag`：存在就不重启，监督进程启动时会清掉它。
-- ⚠️ 挂在 DSH 后台任务里时，DSH 的「自动重启」会等这个任务结束；**先 --stop 再重启 DSH**。
-## 窗口截屏（2026-10-29 新增）
-
-工具：`tools/window-capture.ps1`（PowerShell 5.1，无需额外依赖）
-
-| 用法 | 说明 |
-|---|---|
-| `-List` | 列出所有可见顶层窗口：pid / 标题 / 尺寸 / 位置 |
-| `-Title "QQ"` | 标题包含关键字的窗口（多个取最宽的） |
-| `-ProcessId 37096` | 按 pid 截 |
-| `-Foreground` | 当前前台窗口 |
-| `-FullScreen` | 整个虚拟桌面（多显示器） |
-| `-Out D:\path\shot.png` | 必填，PNG 输出路径 |
-
-实现要点：`PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)` 能抓到被遮挡/后台窗口的内容，
-失败才回退到 `CopyFromScreen`；调用前会把窗口从最小化恢复并置前，进程声明 per-monitor DPI aware 避免坐标错位。
-
-机器人命令（群里 @ 或私聊）：
-
-- `/窗口` → 回当前可见窗口清单
-- `/截图` → 全屏截图并作为图片消息发回来
-- `/截图 QQ` → 标题含「QQ」的窗口
-- `/截图 前台` → 当前前台窗口
-
-截图落盘在 `shots/`（在 `SEND_FILE_ROOTS` 内，所以能直接发出去）。
-限制：截的是**当前登录会话的桌面**——锁屏或无人登录时抓不到内容；UWP 加密视频/受保护内容会是黑块。
-## 设置页（2026-10-29 新增）
-
-由 supervisor 进程提供，**机器人停了页面也还能开**（所以能点「启动」）：
-
-    DSH 左侧导航栏 →「QQ 机器人」
-
-设置页已经并入 DSH 左侧导航栏；机器人没启动时那里会提示“设置服务没有运行”。首次使用直接在「机器人环境」点一次「一键配置」，会建 venv、装依赖并拉起 bot，不用手工准备 Python；后续 DSH 启动会自动检查并升级旧的一键安装副本（含依赖 SDK）并重启守护进程，失败时再点「一键配置」手动兜底。
-
-DSH 生命周期绑定：插件加载后约 1.5s 接管 bot 进程——DSH 启动会用 `--start` 拉起 supervisor（强制 `desired_running=true`），DSH 关闭/卸载插件时写 `state/stop.flag` 并结束 supervisor 与 child。因此正常关闭 DSH 不会再留下一个跑着或停着的孤儿 supervisor。
-
-设置存在 `bot/config.json`，**改完立即生效**（机器人每 2 秒内重读，无需重启）；凭据除外，改完按「重启机器人」。改了 `runtime_config.py` 的默认值 / 换了 `panel.py`，要按「重启守护进程」（面板和 `code_version` 才会换新的）。
-
-| 分组 | 配置项 |
-|---|---|
-| 总开关 | `enabled` / `c2c_enabled` / `group_enabled` / `group_full_mode` |
-| 群聊节奏 | `chatter_batch` / `chatter_max_s` / `chatter_cooldown_s` / `bot_say_memory_s` / `stuck_turn_s` |
-| 发送 | `md_auto` / `ack_delay_s` / `debounce_ms` / `debounce_max_ms` / `max_chars` |
-| 过滤与边界 | `group_allowlist` / `c2c_allowlist`（逗号分隔 openid，空=全部）、`bot_aliases`、`quiet_hours`（如 `23:30-07:00`，该时段不主动插话，@ 照回）、`rate_limit_per_hour`（每会话每小时上限，0=不限） |
-| 图片/文件 | `image_max_mb` / `image_cache_s`（已停用，保留兼容） / `capture_enabled`（`/截图`、`/窗口` 是否可用） |
-| 凭据 | `appid` / `appsecret` / `bridge_url` / `bridge_token`（覆盖 .env，需重启） |
-| 进程 | 启动 / 重启机器人（只换 child）/ 重启守护进程（连 panel 一起换）/ 关闭（不拉起） |
-| 面板 | `panel_host` / `panel_port` |
+Apache-2.0，详见 [LICENSE](LICENSE)。
