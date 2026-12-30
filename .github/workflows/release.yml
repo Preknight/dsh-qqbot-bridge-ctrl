@@ -32,6 +32,22 @@ jobs:
           pathlib.Path("notes.md").write_text(body or f"Release {ver}", encoding="utf-8")
           print("has_section=" + ("true" if body else "false"))
           EOF
+      - name: Build release archive
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#plugin-v}"
+          NAME="dsh-qqbot-bridge-ctrl-${VERSION}"
+          mkdir -p "dist/${NAME}"
+          git archive --format=tar HEAD | tar -x -C "dist/${NAME}"
+          (cd dist && zip -qr "${NAME}.zip" "${NAME}")
+          (cd dist && sha256sum "${NAME}.zip" > "${NAME}.zip.sha256")
+          ls -lh dist
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-qqbot-bridge-ctrl-${{ github.ref_name }}
+          path: dist/*
+          if-no-files-found: error
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -42,3 +58,11 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" --title "v$VERSION" --notes-file notes.md
           fi
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#plugin-v}"
+          NAME="dsh-qqbot-bridge-ctrl-${VERSION}"
+          gh release upload "$GITHUB_REF_NAME" "dist/${NAME}.zip" "dist/${NAME}.zip.sha256" --clobber
